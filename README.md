@@ -1,4 +1,4 @@
-# lzfse
+# lzfse-py
 
 Pure-Python implementation of Apple's LZFSE decompression algorithm (`lzfse.decompress`).
 
