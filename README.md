@@ -6,6 +6,8 @@ Pure-Python implementation of Apple's LZFSE compression and decompression algori
 
 - **Pure Python** — no C compiler, native extensions, or runtime dependencies.
 - **Full codec** — compresses (`bvx-`, `bvxn`, `bvx2`) and decompresses all LZFSE, LZVN, and raw block formats.
+- **Streaming & I/O** — incremental `LZFSECompressor`/`LZFSEDecompressor`, lazy iterators, stream/file helpers, and bounded decompression (`max_length`).
+- **Standalone LZVN & block inspection** — raw `lzvn_compress`/`lzvn_decompress` and header-only `iter_blocks` (`BlockInfo`).
 - **Cross-block matches** — preserves output history across block boundaries.
 - **Flexible inputs** — accepts `bytes`, `bytearray`, and `memoryview`.
 - **Typed** — ships with inline type annotations and a `py.typed` marker.
@@ -20,8 +22,24 @@ compressed = lzfse.compress(data)
 
 try:
     restored = lzfse.decompress(compressed)
+    prefix = lzfse.decompress(compressed, max_length=16)
 except lzfse.LZFSEError as exc:
     print(f"Decompression failed: {exc}")
+
+# Incremental streaming
+with lzfse.LZFSECompressor(chunk_size=65536) as comp:
+    streamed = comp.compress(data[:1000]) + comp.compress(data[1000:]) + comp.finish()
+
+with lzfse.LZFSEDecompressor() as dec:
+    decoded = dec.decompress(streamed[:32]) + dec.decompress(streamed[32:]) + dec.finish()
+
+# Inspect blocks without decompressing payloads
+for block in lzfse.iter_blocks(compressed):
+    print(block.offset, block.magic, block.size, block.raw_size)
+
+# Standalone raw LZVN stream
+raw_lzvn = lzfse.lzvn_compress(data[:512])
+assert lzfse.lzvn_decompress(raw_lzvn) == data[:512]
 ```
 
 ## CLI
@@ -57,12 +75,43 @@ python -m lzfse c file
 
 ## API
 
+### One-shot & Bounded
+
 - `lzfse.compress(data: bytes | bytearray | memoryview) -> bytes`
   Compresses `data` into an LZFSE stream and returns `bytes`. Raises `TypeError` for non-buffer inputs.
-- `lzfse.decompress(data: bytes | bytearray | memoryview) -> bytes`
-  Decompresses an LZFSE stream and returns `bytes`. Raises `TypeError` for non-buffer inputs and `LZFSEError` on invalid or truncated data.
+- `lzfse.decompress(data: bytes | bytearray | memoryview, *, max_length: int | None = None) -> bytes`
+  Decompresses an LZFSE stream and returns `bytes`. If `max_length` is set (`>= 0`), stops once `max_length` bytes are available and returns the prefix without requiring the rest of the stream. Raises `TypeError`/`ValueError` for invalid `max_length` or non-buffer inputs, and `LZFSEError` on invalid or truncated data.
 - `lzfse.LZFSEError`
   `ValueError` subclass raised when a compressed stream is malformed, corrupt, or truncated.
+
+### Incremental Streaming & Iterators
+
+- `lzfse.LZFSECompressor(*, chunk_size: int = 262144)`
+  Incremental LZFSE compressor with `.compress(data) -> bytes`, `.finish() -> bytes`, and context manager support.
+- `lzfse.LZFSEDecompressor()`
+  Incremental LZFSE decompressor with `.decompress(data) -> bytes`, `.finish() -> bytes`, `.finished` property, and context manager support (preserves cross-block match history up to 262,139 bytes).
+- `lzfse.compress_iter(chunks: Iterable[BufferLike], *, chunk_size: int = 262144) -> Iterator[bytes]`
+  Lazily compresses an iterable of buffer-like chunks, yielding non-empty compressed chunks ending with `bvx$`.
+- `lzfse.decompress_iter(chunks: Iterable[BufferLike]) -> Iterator[bytes]`
+  Lazily decompresses an iterable of LZFSE-encoded chunks, yielding decoded blocks incrementally.
+
+### Stream & File Helpers
+
+- `lzfse.compress_stream(reader: BinaryIO, writer: BinaryIO, *, chunk_size: int = 1 << 20) -> None`
+- `lzfse.decompress_stream(reader: BinaryIO, writer: BinaryIO, *, chunk_size: int = 1 << 20) -> None`
+  Stream helpers reading from `reader` and writing incrementally to `writer` without closing or seeking either stream.
+- `lzfse.compress_file(src: str | os.PathLike[str], dst: str | os.PathLike[str], *, chunk_size: int = 1 << 20) -> None`
+- `lzfse.decompress_file(src: str | os.PathLike[str], dst: str | os.PathLike[str], *, chunk_size: int = 1 << 20) -> None`
+  Convenience file helpers accepting path strings or `os.PathLike` objects.
+
+### Standalone LZVN & Block Inspection
+
+- `lzfse.lzvn_compress(data: bytes | bytearray | memoryview) -> bytes`
+- `lzfse.lzvn_decompress(data: bytes | bytearray | memoryview) -> bytes`
+  Compress and decompress standalone raw LZVN streams (terminating with the 8-byte LZVN EOS marker, without `bvxn` framing).
+- `lzfse.BlockInfo(offset: int, magic: bytes, size: int, raw_size: int | None)`
+- `lzfse.iter_blocks(data: bytes | bytearray | memoryview) -> Iterator[BlockInfo]`
+  Parse LZFSE stream headers without decompressing payloads and yield `BlockInfo` records for each block through `bvx$`.
 
 ## Testing
 
@@ -85,17 +134,22 @@ pytest -v
 ├── lzfse/
 │   ├── __init__.py
 │   ├── __main__.py
+│   ├── _blocks.py
 │   ├── _cli.py
 │   ├── _decode.py
 │   ├── _encode.py
 │   ├── _fse.py
 │   ├── _lzvn.py
+│   ├── _stream.py
 │   └── py.typed
 ├── tests/
 │   ├── fixtures/lzfse_block.bin
+│   ├── test_blocks.py
 │   ├── test_cli.py
 │   ├── test_lzfse.py
-│   └── test_smoke.py
+│   ├── test_lzvn.py
+│   ├── test_smoke.py
+│   └── test_stream.py
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md
 ├── LICENSE
