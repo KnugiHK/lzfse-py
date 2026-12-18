@@ -24,6 +24,27 @@ except lzfse.LZFSEError as exc:
     print(f"Decompression failed: {exc}")
 ```
 
+## CLI
+
+```bash
+# Compress `file` to `file.lzfse`
+lzfse-py c file
+
+# Decompress `file.lzfse` back to `file`
+lzfse-py d file.lzfse
+
+# Specify an explicit output path or overwrite an existing file
+lzfse-py c file -o compressed.bin -f
+lzfse-py d compressed.bin -o restored.bin
+
+# Read from stdin / write to stdout using `-`
+lzfse-py c - < file > file.lzfse
+lzfse-py d - < file.lzfse > restored
+
+# Or invoke as a Python module without installing scripts
+python -m lzfse c file
+```
+
 ## Supported Blocks
 
 | Magic | Format | Support | Notes |
@@ -63,6 +84,8 @@ pytest -v
 │   └── PULL_REQUEST_TEMPLATE.md
 ├── lzfse/
 │   ├── __init__.py
+│   ├── __main__.py
+│   ├── _cli.py
 │   ├── _decode.py
 │   ├── _encode.py
 │   ├── _fse.py
@@ -70,6 +93,7 @@ pytest -v
 │   └── py.typed
 ├── tests/
 │   ├── fixtures/lzfse_block.bin
+│   ├── test_cli.py
 │   ├── test_lzfse.py
 │   └── test_smoke.py
 ├── CHANGELOG.md

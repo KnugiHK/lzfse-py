@@ -29,6 +29,9 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
 
+[project.scripts]
+lzfse-py = "lzfse._cli:main"
+
 [tool.setuptools.packages.find]
 include = ["lzfse*"]
 
