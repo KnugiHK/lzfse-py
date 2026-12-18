@@ -1,4 +1,4 @@
-"""Tests for pure-Python lzfse.decompress."""
+"""Tests for pure-Python lzfse compress and decompress."""
 
 from __future__ import annotations
 
@@ -13,8 +13,16 @@ from pathlib import Path
 import pytest
 
 import lzfse
-from lzfse import LZFSEError, decompress
-from lzfse._decode import _V1_HEADER_STRUCT, _parse_v2_header
+from lzfse import LZFSEError, compress, decompress
+from lzfse._decode import _D_BASE_VALUE, _D_EXTRA_BITS, _V1_HEADER_STRUCT, _parse_v2_header
+from lzfse._encode import _d_sym_from_value
+from lzfse._fse import (
+    FSEInStream,
+    FSEOutStream,
+    init_decoder_table,
+    init_encoder_table,
+    normalize_freq,
+)
 from lzfse._lzvn import (
     _OPC_EOS,
     _OPC_LRG_D,
@@ -165,10 +173,11 @@ def test_standalone_bvx1_vector() -> None:
 
 
 def test_public_exports() -> None:
+    assert hasattr(lzfse, "compress")
     assert hasattr(lzfse, "decompress")
     assert hasattr(lzfse, "LZFSEError")
     assert issubclass(LZFSEError, ValueError)
-    assert lzfse.__all__ == ["decompress", "LZFSEError"]
+    assert lzfse.__all__ == ["compress", "decompress", "LZFSEError"]
 
 
 def test_input_buffer_types() -> None:
@@ -400,3 +409,146 @@ def test_corrupt_header_fields_raise_lzfse_error() -> None:
     bad_lzvn = bad_lzvn[:-4] + b"\x00bvx$"
     with pytest.raises(LZFSEError):
         decompress(bad_lzvn)
+
+
+def test_fse_encode_decode_roundtrip() -> None:
+    occ = [100, 40, 20, 5, 1, 0, 12, 33] + [0] * 248
+    freq = normalize_freq(1024, 256, occ)
+    assert sum(freq) == 1024
+
+    s0_tbl, k_tbl, d0_tbl, d1_tbl = init_encoder_table(1024, freq)
+    dec_k, dec_sym, dec_delta = init_decoder_table(1024, freq)
+
+    symbols = [0, 1, 2, 3, 4, 6, 7, 0, 0, 7, 2, 1, 4, 0, 6, 3]
+    out = FSEOutStream()
+    state = 0
+    for sym in reversed(symbols):
+        k = k_tbl[sym]
+        nbits = k if state >= s0_tbl[sym] else k - 1
+        delta = d0_tbl[sym] if state >= s0_tbl[sym] else d1_tbl[sym]
+        out.push(nbits, state & ((1 << nbits) - 1))
+        state = delta + (state >> nbits)
+        out.flush()
+    payload, final_bits = out.finish()
+
+    padded = b"\x00" * 8 + payload
+    stream = FSEInStream(padded, len(padded), 8, final_bits)
+    stream.buf_start = 0
+    decoded = []
+    for _ in range(len(symbols)):
+        stream.flush()
+        decoded.append(dec_sym[state])
+        state = dec_delta[state] + stream.pull(dec_k[state])
+    assert decoded == symbols
+
+
+def test_fse_normalize_freq_edge_cases() -> None:
+    # All-zero occurrences
+    freq_zero = normalize_freq(64, 20, [0] * 20)
+    assert sum(freq_zero) == 64
+    assert freq_zero[0] == 64
+
+    # Single active symbol -> k == 0 in init_encoder_table
+    occ_single = [0] * 20
+    occ_single[7] = 500
+    freq_single = normalize_freq(64, 20, occ_single)
+    assert freq_single[7] == 64
+    assert sum(freq_single) == 64
+    s0_tbl, k_tbl, d0_tbl, d1_tbl = init_encoder_table(64, freq_single)
+    assert k_tbl[7] == 0
+    assert s0_tbl[7] == 0
+    assert d1_tbl[7] == 0
+
+    # Uniform & skewed overrun adjustment (triggers adjust_freqs path)
+    occ_many = [1] * 256
+    freq_many = normalize_freq(1024, 256, occ_many)
+    assert sum(freq_many) == 1024
+    assert all(f >= 1 for f in freq_many)
+
+    occ_overrun = [2] * 32 + [1] * 32
+    freq_overrun = normalize_freq(64, 64, occ_overrun)
+    assert sum(freq_overrun) == 64
+    assert all(f >= 1 for f in freq_overrun)
+
+
+def test_d_sym_from_value() -> None:
+    for sym in range(64):
+        base = _D_BASE_VALUE[sym]
+        span = 1 << _D_EXTRA_BITS[sym]
+        assert _d_sym_from_value(base) == sym
+        assert _d_sym_from_value(base + span - 1) == sym
+        if span > 2:
+            assert _d_sym_from_value(base + span // 2) == sym
+
+
+def test_compress_roundtrip_all_sizes_and_patterns() -> None:
+    rng = random.Random(12345)
+    observed_magics: set[bytes] = set()
+
+    cases: list[bytes] = [
+        b"",
+        b"x",
+        b"1234567",
+        rng.randbytes(7),
+        rng.randbytes(200),
+        b"ABCD1234" * 25,  # LZVN
+        b"A" * 300,  # LZVN D=1 overlap
+        (b"Boundary-0123456789-" * 210)[:4095],
+        (b"Boundary-0123456789-" * 210)[:4096],
+        (b"Boundary-0123456789-" * 210)[:4097],
+        b"Z" * 5000,  # D=1 + long match > 2359
+        b"XY" * 3000,  # D=2
+        b"ABC" * 2500,  # D=3
+        b"1234567" * 1500,  # D=7
+        # Long literal run > 315 + match
+        rng.randbytes(700) + (b"MATCH_BLOCK_" * 400),
+        # Pure incompressible >= 4096 -> bvx- fallback
+        rng.randbytes(8192),
+        # Mixed multi-block with cross-block references
+        (b"Header repeated text! " * 3000)
+        + rng.randbytes(20000)
+        + (b"Tail repeated text! " * 3000),
+        # > 100 KB structured text spanning multiple LZFSE blocks
+        b"".join(f"Row-{i:05d}: val={i % 113:03d}\n".encode() for i in range(6000)),
+    ]
+
+    for raw in cases:
+        compressed = compress(raw)
+        observed_magics.update(extract_block_magics(compressed))
+        assert decompress(compressed) == raw
+
+    assert {b"bvx$", b"bvx-", b"bvxn", b"bvx2"}.issubset(observed_magics)
+
+    # Verify buffer input types for compress
+    sample = b"Hello LZFSE compress! " * 300
+    expected_compressed = compress(sample)
+    assert compress(bytearray(sample)) == expected_compressed
+    assert compress(memoryview(sample)) == expected_compressed
+    padded = b"PAD" + sample + b"END"
+    assert compress(memoryview(padded)[3:-3]) == expected_compressed
+    doubled = bytes(b for byte in sample[:50] for b in (byte, 0))
+    assert decompress(compress(memoryview(doubled)[::2])) == sample[:50]
+
+    for bad in ("abc", 123, None, object()):
+        with pytest.raises(TypeError):
+            compress(bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(not HAS_REF_BIN, reason="Reference C binary not available")
+def test_compress_decoded_by_reference_c() -> None:
+    rng = random.Random(99)
+    cases = [
+        b"A",
+        b"1234567",
+        rng.randbytes(50),
+        b"SQLite format 3\x00" + b"backup data " * 200,
+        b"ABCD1234" * 400,
+        (b"Compressible block A " * 500)
+        + rng.randbytes(16384)
+        + (b"Compressible block B " * 500),
+        b"".join(f"Line {i:04d} some repeating payload.\n".encode() for i in range(4000)),
+    ]
+
+    for raw in cases:
+        compressed = compress(raw)
+        assert ref_decode(compressed) == raw

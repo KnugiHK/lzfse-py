@@ -210,3 +210,249 @@ def decode_lzvn(
 
     if not end_of_stream or p != src_end or len(dst) != dst_limit:
         raise LZFSEError("Invalid LZVN block termination or byte count mismatch")
+
+
+_LZVN_MAX_DISTANCE = 0xFFFF
+_LZVN_MAX_LITERAL_BACKLOG = 400
+
+
+def _emit_lzvn_literal(out: bytearray, src: bytes, p: int, lit_len: int) -> None:
+    """Emit literal-only LZVN instructions for lit_len bytes starting at src[p]."""
+    while lit_len > 15:
+        x = 271 if lit_len > 271 else lit_len
+        out.append(0xE0)
+        out.append(x - 16)
+        out.extend(src[p : p + x])
+        p += x
+        lit_len -= x
+    if lit_len > 0:
+        out.append(0xE0 + lit_len)
+        out.extend(src[p : p + lit_len])
+
+
+def _emit_lzvn_match(
+    out: bytearray,
+    src: bytes,
+    p: int,
+    lit_len: int,
+    match_len: int,
+    dist: int,
+    d_prev: int,
+) -> None:
+    """Emit (lit_len, match_len, dist) LZVN instructions with match_len >= 3."""
+    while lit_len > 15:
+        x = 271 if lit_len > 271 else lit_len
+        out.append(0xE0)
+        out.append(x - 16)
+        out.extend(src[p : p + x])
+        p += x
+        lit_len -= x
+    if lit_len > 3:
+        out.append(0xE0 + lit_len)
+        out.extend(src[p : p + lit_len])
+        p += lit_len
+        lit_len = 0
+
+    max_x = 10 - 2 * lit_len
+    x = match_len if match_len <= max_x else max_x
+    rem_m = match_len - x
+    x_enc = x - 3
+
+    if dist == d_prev:
+        if lit_len == 0:
+            out.append(0xF0 + x)
+        else:
+            out.append((lit_len << 6) | (x_enc << 3) | 6)
+            out.extend(src[p : p + lit_len])
+    elif dist < 0x600:
+        out.append((lit_len << 6) | (x_enc << 3) | (dist >> 8))
+        out.append(dist & 0xFF)
+        if lit_len:
+            out.extend(src[p : p + lit_len])
+    elif dist >= 16384 or rem_m == 0 or x + rem_m > 34:
+        out.append((lit_len << 6) | (x_enc << 3) | 7)
+        out.append(dist & 0xFF)
+        out.append((dist >> 8) & 0xFF)
+        if lit_len:
+            out.extend(src[p : p + lit_len])
+    else:
+        x_med = x_enc + rem_m
+        rem_m = 0
+        out.append(0xA0 | (lit_len << 3) | (x_med >> 2))
+        opc23 = (dist << 2) | (x_med & 3)
+        out.append(opc23 & 0xFF)
+        out.append((opc23 >> 8) & 0xFF)
+        if lit_len:
+            out.extend(src[p : p + lit_len])
+
+    while rem_m > 15:
+        xm = 271 if rem_m > 271 else rem_m
+        out.append(0xF0)
+        out.append(xm - 16)
+        rem_m -= xm
+    if rem_m > 0:
+        out.append(0xF0 + rem_m)
+
+
+def _eval_lzvn_candidate(
+    src: bytes,
+    src_len: int,
+    src_literal: int,
+    ref: int,
+    pos: int,
+    is_prev: bool,
+) -> tuple[int, int, int, int] | None:
+    """Evaluate a 3+ byte LZVN match candidate, returning (m_begin, m_end, dist, gain)."""
+    dist = pos - ref
+    if dist <= 0 or dist > _LZVN_MAX_DISTANCE:
+        return None
+    if src[ref : ref + 3] != src[pos : pos + 3]:
+        return None
+
+    m_end = pos + 3
+    ref_end = ref + 3
+    while m_end + 32 <= src_len and src[ref_end : ref_end + 32] == src[m_end : m_end + 32]:
+        m_end += 32
+        ref_end += 32
+    while m_end + 8 <= src_len and src[ref_end : ref_end + 8] == src[m_end : m_end + 8]:
+        m_end += 8
+        ref_end += 8
+    while m_end < src_len and src[ref_end] == src[m_end]:
+        m_end += 1
+        ref_end += 1
+
+    m_begin = pos
+    while ref > 0 and m_begin > src_literal and src[ref - 1] == src[m_begin - 1]:
+        ref -= 1
+        m_begin -= 1
+
+    m_len = m_end - m_begin
+    if is_prev:
+        gain = m_len - 1
+    elif dist < 0x600:
+        gain = m_len - 2
+    else:
+        gain = m_len - 3
+
+    if gain <= 0:
+        return None
+    return m_begin, m_end, dist, gain
+
+
+def encode_lzvn(src: bytes) -> bytes:
+    """Compress src using LZVN and return the LZVN block payload (including EOS)."""
+    src_len = len(src)
+    out = bytearray()
+    src_literal = 0
+    d_prev = 0
+    table: dict[bytes, list[int]] = {}
+    pending: tuple[int, int, int, int] | None = None
+
+    pos = 0
+    while pos <= src_len - 3:
+        key = src[pos : pos + 3]
+        refs = table.get(key)
+
+        incoming: tuple[int, int, int, int] | None = None
+        if refs is not None:
+            for ref in refs:
+                cand = _eval_lzvn_candidate(src, src_len, src_literal, ref, pos, False)
+                if cand is not None and (
+                    incoming is None
+                    or cand[3] > incoming[3]
+                    or (cand[3] == incoming[3] and cand[1] > incoming[1] + 1)
+                ):
+                    incoming = cand
+
+        if d_prev != 0 and pos >= d_prev:
+            cand = _eval_lzvn_candidate(
+                src, src_len, src_literal, pos - d_prev, pos, True
+            )
+            if cand is not None and (
+                incoming is None
+                or cand[3] > incoming[3]
+                or (cand[3] == incoming[3] and cand[1] > incoming[1] + 1)
+            ):
+                incoming = cand
+
+        if refs is None:
+            if len(table) >= 65536:
+                table.clear()
+            table[key] = [pos]
+        else:
+            refs.insert(0, pos)
+            if len(refs) > 4:
+                del refs[4:]
+
+        if incoming is None:
+            if pos - src_literal >= _LZVN_MAX_LITERAL_BACKLOG:
+                if pending is not None:
+                    _emit_lzvn_match(
+                        out,
+                        src,
+                        src_literal,
+                        pending[0] - src_literal,
+                        pending[1] - pending[0],
+                        pending[2],
+                        d_prev,
+                    )
+                    d_prev = pending[2]
+                    src_literal = pending[1]
+                    pending = None
+                    pos = max(pos + 1, src_literal)
+                    continue
+                _emit_lzvn_literal(out, src, src_literal, 271)
+                src_literal += 271
+            pos += 1
+            continue
+
+        if pending is None:
+            pending = incoming
+            pos += 1
+        elif pending[1] <= incoming[0]:
+            _emit_lzvn_match(
+                out,
+                src,
+                src_literal,
+                pending[0] - src_literal,
+                pending[1] - pending[0],
+                pending[2],
+                d_prev,
+            )
+            d_prev = pending[2]
+            src_literal = pending[1]
+            pending = incoming
+            pos += 1
+        else:
+            best = incoming if incoming[3] > pending[3] else pending
+            _emit_lzvn_match(
+                out,
+                src,
+                src_literal,
+                best[0] - src_literal,
+                best[1] - best[0],
+                best[2],
+                d_prev,
+            )
+            d_prev = best[2]
+            src_literal = best[1]
+            pending = None
+            pos = max(pos + 1, src_literal)
+
+    if pending is not None:
+        _emit_lzvn_match(
+            out,
+            src,
+            src_literal,
+            pending[0] - src_literal,
+            pending[1] - pending[0],
+            pending[2],
+            d_prev,
+        )
+        src_literal = pending[1]
+
+    if src_literal < src_len:
+        _emit_lzvn_literal(out, src, src_literal, src_len - src_literal)
+
+    out.extend(b"\x06\x00\x00\x00\x00\x00\x00\x00")
+    return bytes(out)

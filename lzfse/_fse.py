@@ -148,3 +148,108 @@ class FSEInStream:
         result = self.accum >> self.accum_nbits
         self.accum &= (1 << self.accum_nbits) - 1
         return result
+
+
+def normalize_freq(nstates: int, nsymbols: int, occ: Sequence[int]) -> list[int]:
+    """Normalize symbol occurrence counts to a frequency table summing to nstates."""
+    s_count = sum(occ[:nsymbols])
+    highprec_step = 0 if s_count == 0 else ((1 << 31) // s_count)
+    shift = 31 - nstates.bit_length()
+
+    freq = [0] * nsymbols
+    remaining = nstates
+    max_freq = 0
+    max_freq_sym = 0
+
+    for i in range(nsymbols):
+        ti = occ[i]
+        f = (((ti * highprec_step) >> shift) + 1) >> 1
+        if f == 0 and ti != 0:
+            f = 1
+        freq[i] = f
+        remaining -= f
+        if f > max_freq:
+            max_freq = f
+            max_freq_sym = i
+
+    if -remaining < (max_freq >> 2):
+        freq[max_freq_sym] += remaining
+    else:
+        overrun = -remaining
+        for adj_shift in (3, 2, 1, 0):
+            if overrun == 0:
+                break
+            for sym in range(nsymbols):
+                if freq[sym] > 1:
+                    n = (freq[sym] - 1) >> adj_shift
+                    if n > overrun:
+                        n = overrun
+                    freq[sym] -= n
+                    overrun -= n
+                    if overrun == 0:
+                        break
+
+    return freq
+
+
+def init_encoder_table(
+    nstates: int, freq: Sequence[int]
+) -> tuple[list[int], list[int], list[int], list[int]]:
+    """Build FSE symbol encoder tables (s0, k, delta0, delta1) of length len(freq)."""
+    nsymbols = len(freq)
+    s0_tbl = [0] * nsymbols
+    k_tbl = [0] * nsymbols
+    delta0_tbl = [0] * nsymbols
+    delta1_tbl = [0] * nsymbols
+
+    n_bits = nstates.bit_length()
+    offset = 0
+
+    for sym, f in enumerate(freq):
+        if f == 0:
+            continue
+        k = n_bits - f.bit_length()
+        s0_tbl[sym] = (f << k) - nstates
+        k_tbl[sym] = k
+        delta0_tbl[sym] = offset - f + (nstates >> k)
+        delta1_tbl[sym] = 0 if k == 0 else offset - f + (nstates >> (k - 1))
+        offset += f
+
+    return s0_tbl, k_tbl, delta0_tbl, delta1_tbl
+
+
+class FSEOutStream:
+    """64-bit FSE output bit-stream matching fse_out_stream64."""
+
+    __slots__ = ("accum", "accum_nbits", "buf")
+
+    def __init__(self, initial_bytes: bytes = b"") -> None:
+        self.accum = 0
+        self.accum_nbits = 0
+        self.buf = bytearray(initial_bytes)
+
+    def push(self, n: int, b: int) -> None:
+        """Append n bits from b to the accumulator."""
+        if n:
+            self.accum |= b << self.accum_nbits
+            self.accum_nbits += n
+
+    def flush(self) -> None:
+        """Write full bytes from the accumulator, leaving 0..7 bits."""
+        nbytes = self.accum_nbits >> 3
+        if nbytes:
+            nbits = nbytes << 3
+            self.buf.extend((self.accum & ((1 << nbits) - 1)).to_bytes(nbytes, "little"))
+            self.accum >>= nbits
+            self.accum_nbits -= nbits
+
+    def finish(self) -> tuple[bytes, int]:
+        """Flush remaining bits (padded with 0) and return (bytes, final_bits in [-7, 0])."""
+        nbits = (self.accum_nbits + 7) & -8
+        nbytes = nbits >> 3
+        if nbytes:
+            self.buf.extend(self.accum.to_bytes(nbytes, "little"))
+        final_bits = self.accum_nbits - nbits
+        self.accum = 0
+        self.accum_nbits = final_bits
+        return bytes(self.buf), final_bits

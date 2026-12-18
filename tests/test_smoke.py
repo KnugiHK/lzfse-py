@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from lzfse import decompress
+from lzfse import compress, decompress
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "lzfse_block.bin"
 REF_BIN = Path("/tmp/lzfse-ref/build/bin/lzfse")
@@ -24,6 +24,10 @@ def test_lzfse_block_fixture_smoke() -> None:
     assert output.startswith(b"SQLite format 3\x00")
     assert output == expected
 
+    recompressed = compress(output)
+    assert len(recompressed) < len(output)
+    assert decompress(recompressed) == output
+
     if REF_BIN.is_file() and os.access(REF_BIN, os.X_OK):
         proc = subprocess.run(
             [str(REF_BIN), "-decode"],
@@ -32,3 +36,10 @@ def test_lzfse_block_fixture_smoke() -> None:
             check=True,
         )
         assert output == proc.stdout
+        proc_re = subprocess.run(
+            [str(REF_BIN), "-decode"],
+            input=recompressed,
+            capture_output=True,
+            check=True,
+        )
+        assert proc_re.stdout == output
