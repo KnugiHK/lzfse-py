@@ -1,0 +1,20 @@
+name: Feature Request
+description: Suggest a feature or improvement for lzfse
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the proposed feature.
+    validations:
+      required: true
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use Case
+      description: Why is this useful, and how would you use it?
+    validations:
+      required: true
