@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Pure-Python `lzfse.compress` emitting `bvx$`, `bvx-`, `bvxn` (LZVN), and `bvx2` (LZFSE v2) blocks.
+- FSE frequency normalization (`normalize_freq`), encoder tables (`init_encoder_table`), and 64-bit `FSEOutStream`.
+- LZVN encoder (`encode_lzvn`) and LZFSE v2 block encoder.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added

@@ -1,11 +1,11 @@
 # lzfse-py
 
-Pure-Python implementation of Apple's LZFSE decompression algorithm (`lzfse.decompress`).
+Pure-Python implementation of Apple's LZFSE compression and decompression algorithms (`lzfse.compress`, `lzfse.decompress`).
 
 ## Features
 
 - **Pure Python** — no C compiler, native extensions, or runtime dependencies.
-- **Full block support** — decodes all LZFSE, LZVN, and raw block formats.
+- **Full codec** — compresses (`bvx-`, `bvxn`, `bvx2`) and decompresses all LZFSE, LZVN, and raw block formats.
 - **Cross-block matches** — preserves output history across block boundaries.
 - **Flexible inputs** — accepts `bytes`, `bytearray`, and `memoryview`.
 - **Typed** — ships with inline type annotations and a `py.typed` marker.
@@ -15,30 +15,33 @@ Pure-Python implementation of Apple's LZFSE decompression algorithm (`lzfse.deco
 ```python
 import lzfse
 
-compressed = b"bvx-\x05\x00\x00\x00hellobvx$"
+data = b"The quick brown fox jumps over the lazy dog. " * 100
+compressed = lzfse.compress(data)
+
 try:
-    raw = lzfse.decompress(compressed)
+    restored = lzfse.decompress(compressed)
 except lzfse.LZFSEError as exc:
     print(f"Decompression failed: {exc}")
 ```
 
 ## Supported Blocks
 
-| Magic | Format | Notes |
-| --- | --- | --- |
-| `bvx$` | End of stream | Terminates decoding |
-| `bvx-` | Uncompressed | Copies raw payload bytes |
-| `bvx1` | LZFSE v1 | Uncompressed FSE frequency tables |
-| `bvx2` | LZFSE v2 | Bit-packed header & Huffman-coded tables |
-| `bvxn` | LZVN | Fast LZ77-style compressed block |
+| Magic | Format | Support | Notes |
+| --- | --- | --- | --- |
+| `bvx$` | End of stream | Encode & Decode | Terminates the stream |
+| `bvx-` | Uncompressed | Encode & Decode | Raw fallback for tiny or incompressible data |
+| `bvx1` | LZFSE v1 | Decode | Uncompressed FSE frequency tables |
+| `bvx2` | LZFSE v2 | Encode & Decode | Bit-packed header & Huffman-coded tables |
+| `bvxn` | LZVN | Encode & Decode | Fast LZ77-style block for inputs < 4 KiB |
 
 ## API
 
+- `lzfse.compress(data: bytes | bytearray | memoryview) -> bytes`
+  Compresses `data` into an LZFSE stream and returns `bytes`. Raises `TypeError` for non-buffer inputs.
 - `lzfse.decompress(data: bytes | bytearray | memoryview) -> bytes`
-  Decompresses an LZFSE stream and returns the decoded `bytes`.
-  Raises `TypeError` for non-buffer inputs and `LZFSEError` on invalid or truncated data.
+  Decompresses an LZFSE stream and returns `bytes`. Raises `TypeError` for non-buffer inputs and `LZFSEError` on invalid or truncated data.
 - `lzfse.LZFSEError`
-  `ValueError` subclass raised when a stream is malformed, corrupt, or truncated.
+  `ValueError` subclass raised when a compressed stream is malformed, corrupt, or truncated.
 
 ## Testing
 
@@ -61,6 +64,7 @@ pytest -v
 ├── lzfse/
 │   ├── __init__.py
 │   ├── _decode.py
+│   ├── _encode.py
 │   ├── _fse.py
 │   ├── _lzvn.py
 │   └── py.typed

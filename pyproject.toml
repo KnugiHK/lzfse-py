@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lzfse"
 version = "0.1.0"
-description = "Pure-Python implementation of Apple's LZFSE decompression algorithm"
+description = "Pure-Python implementation of Apple's LZFSE compression and decompression algorithms"
 readme = "README.md"
 license = { text = "BSD-3-Clause" }
 requires-python = ">=3.11"
