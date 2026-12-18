@@ -1,0 +1,402 @@
+"""Tests for pure-Python lzfse.decompress."""
+
+from __future__ import annotations
+
+import os
+import random
+import re
+import struct
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+import lzfse
+from lzfse import LZFSEError, decompress
+from lzfse._decode import _V1_HEADER_STRUCT, _parse_v2_header
+from lzfse._lzvn import (
+    _OPC_EOS,
+    _OPC_LRG_D,
+    _OPC_LRG_L,
+    _OPC_LRG_M,
+    _OPC_MED_D,
+    _OPC_NOP,
+    _OPC_PRE_D,
+    _OPC_SML_D,
+    _OPC_SML_L,
+    _OPC_SML_M,
+    _OPC_TABLE,
+    _OPC_UDEF,
+)
+
+REF_BIN = Path("/tmp/lzfse-ref/build/bin/lzfse")
+REF_LZVN_C = Path("/tmp/lzfse-ref/src/lzvn_decode_base.c")
+
+HAS_REF_BIN = REF_BIN.is_file() and os.access(REF_BIN, os.X_OK)
+HAS_REF_SRC = REF_LZVN_C.is_file()
+
+# Embedded compressed vectors produced by the reference Apple LZFSE encoder
+VEC_EMPTY = b"bvx$"
+VEC_UNCOMPRESSED_RAW = b"Hello, LZFSE!"
+VEC_UNCOMPRESSED = b"bvx-\r\x00\x00\x00Hello, LZFSE!bvx$"
+VEC_LZVN_RAW = b"ABCD1234" * 20
+VEC_LZVN = b"bvxn\xa0\x00\x00\x00\x19\x00\x00\x00\xe8ABCD12348\x08\xf0{\xe3234\x06\x00\x00\x00\x00\x00\x00\x00bvx$"
+VEC_V2_RAW = b"The quick brown fox jumps over the lazy dog. " * 200
+VEC_V2 = bytes.fromhex(
+    "62767832282300003400d0010005006005f9a7991e110020a10000003cbc400f"
+    "ef00005c0100c0155700000000f01bbc20bf010000c06f000000000000000000"
+    "0000000000000000000000c0fb020000c03f000000000000000000c0310000c0"
+    "f1f1f13ff0231cff03ffc0f1f1f1f1f1f12b717cfc0f1c1fff03c7c7c7ffc031"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "000040e7a3e2518c33a894dc7827fd925ae67b6e8bed8dff75aeea40c1090000"
+    "000000000000c00bff7fff1ffe1f0762767824"
+)
+
+
+def ref_encode(data: bytes) -> bytes:
+    proc = subprocess.run(
+        [str(REF_BIN), "-encode"],
+        input=data,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def ref_decode(data: bytes) -> bytes:
+    proc = subprocess.run(
+        [str(REF_BIN), "-decode"],
+        input=data,
+        capture_output=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+def bvx2_to_bvx1_stream(v2_stream: bytes) -> bytes:
+    """Convert a single-block bvx2 + bvx$ stream into a bvx1 + bvx$ stream."""
+    assert v2_stream.startswith(b"bvx2")
+    n_raw_bytes = struct.unpack_from("<I", v2_stream, 4)[0]
+    (
+        n_literals,
+        n_matches,
+        n_literal_payload_bytes,
+        n_lmd_payload_bytes,
+        literal_bits,
+        literal_state,
+        lmd_bits,
+        l_state,
+        m_state,
+        d_state,
+        l_freq,
+        m_freq,
+        d_freq,
+        literal_freq,
+        header_size,
+    ) = _parse_v2_header(v2_stream, 0, len(v2_stream))
+
+    v1_header = _V1_HEADER_STRUCT.pack(
+        0x31787662,  # bvx1
+        n_raw_bytes,
+        n_literal_payload_bytes + n_lmd_payload_bytes,
+        n_literals,
+        n_matches,
+        n_literal_payload_bytes,
+        n_lmd_payload_bytes,
+        literal_bits,
+        *literal_state,
+        lmd_bits,
+        l_state,
+        m_state,
+        d_state,
+        *l_freq,
+        *m_freq,
+        *d_freq,
+        *literal_freq,
+    )
+    assert len(v1_header) == 772
+    return v1_header + v2_stream[header_size:]
+
+
+def extract_block_magics(stream: bytes) -> list[bytes]:
+    """Walk an LZFSE stream and return the 4-byte magic of each block."""
+    magics: list[bytes] = []
+    pos = 0
+    while pos < len(stream):
+        magic = stream[pos : pos + 4]
+        magics.append(magic)
+        if magic == b"bvx$":
+            break
+        if magic == b"bvx-":
+            n_raw = struct.unpack_from("<I", stream, pos + 4)[0]
+            pos += 8 + n_raw
+        elif magic == b"bvxn":
+            n_payload = struct.unpack_from("<I", stream, pos + 8)[0]
+            pos += 12 + n_payload
+        elif magic == b"bvx1":
+            n_lit, n_lmd = struct.unpack_from("<II", stream, pos + 20)
+            pos += 772 + n_lit + n_lmd
+        elif magic == b"bvx2":
+            _, _, v0, v1, v2 = struct.unpack_from("<IIQQQ", stream, pos)
+            n_lit = (v0 >> 20) & 0xFFFFF
+            n_lmd = (v1 >> 40) & 0xFFFFF
+            hdr_sz = v2 & 0xFFFFFFFF
+            pos += hdr_sz + n_lit + n_lmd
+        else:
+            raise AssertionError(f"Unexpected magic {magic!r} at {pos}")
+    return magics
+
+
+def test_standalone_vectors() -> None:
+    assert decompress(VEC_EMPTY) == b""
+    assert decompress(b"bvx-\x00\x00\x00\x00bvx$") == b""
+    assert decompress(VEC_UNCOMPRESSED) == VEC_UNCOMPRESSED_RAW
+    assert decompress(VEC_LZVN) == VEC_LZVN_RAW
+    assert decompress(VEC_V2) == VEC_V2_RAW
+
+
+def test_standalone_bvx1_vector() -> None:
+    v1_stream = bvx2_to_bvx1_stream(VEC_V2)
+    assert v1_stream.startswith(b"bvx1")
+    assert decompress(v1_stream) == VEC_V2_RAW
+    if HAS_REF_BIN:
+        assert ref_decode(v1_stream) == VEC_V2_RAW
+
+
+def test_public_exports() -> None:
+    assert hasattr(lzfse, "decompress")
+    assert hasattr(lzfse, "LZFSEError")
+    assert issubclass(LZFSEError, ValueError)
+    assert lzfse.__all__ == ["decompress", "LZFSEError"]
+
+
+def test_input_buffer_types() -> None:
+    assert decompress(bytearray(VEC_V2)) == VEC_V2_RAW
+    mv = memoryview(VEC_V2)
+    assert decompress(mv) == VEC_V2_RAW
+
+    padded = b"PADDING!" + VEC_V2 + b"!TAIL"
+    sliced = memoryview(padded)[8:-5]
+    assert decompress(sliced) == VEC_V2_RAW
+
+    # Non-byte-format memoryview (e.g. uint16 view)
+    u16 = memoryview(VEC_UNCOMPRESSED).cast("H") if len(VEC_UNCOMPRESSED) % 2 == 0 else None
+    if u16 is not None:
+        assert decompress(u16) == VEC_UNCOMPRESSED_RAW
+
+    # Strided non-contiguous memoryview
+    doubled = bytes(b for byte in VEC_UNCOMPRESSED for b in (byte, 0))
+    strided = memoryview(doubled)[::2]
+    assert not strided.c_contiguous
+    assert decompress(strided) == VEC_UNCOMPRESSED_RAW
+
+    for bad in ("bvx$", 123, None, object()):
+        with pytest.raises(TypeError):
+            decompress(bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(not HAS_REF_SRC, reason="Reference C source not available")
+def test_lzvn_opcode_table_matches_c() -> None:
+    text = REF_LZVN_C.read_text(encoding="utf-8")
+    m = re.search(r"opc_tbl\[256\]\s*=\s*\{(.*?)\};", text, re.DOTALL)
+    assert m is not None
+    labels = re.findall(r"&&([a-z_]+)", m.group(1))
+    assert len(labels) == 256
+    label_map = {
+        "sml_d": _OPC_SML_D,
+        "med_d": _OPC_MED_D,
+        "lrg_d": _OPC_LRG_D,
+        "pre_d": _OPC_PRE_D,
+        "sml_m": _OPC_SML_M,
+        "lrg_m": _OPC_LRG_M,
+        "sml_l": _OPC_SML_L,
+        "lrg_l": _OPC_LRG_L,
+        "nop": _OPC_NOP,
+        "eos": _OPC_EOS,
+        "udef": _OPC_UDEF,
+    }
+    for opc, lbl in enumerate(labels):
+        assert _OPC_TABLE[opc] == label_map[lbl], f"Mismatch at opcode 0x{opc:02x}"
+
+
+@pytest.mark.skipif(not HAS_REF_BIN, reason="Reference C binary not available")
+def test_reference_roundtrips_all_block_types() -> None:
+    rng = random.Random(42)
+    observed_magics: set[bytes] = set()
+
+    cases: list[bytes] = [
+        # Tiny inputs -> bvx-
+        b"A",
+        b"AB",
+        b"1234567",
+        b"0123456789abcde",
+        # Small compressible -> bvxn (LZVN)
+        b"A" * 64,
+        b"AB" * 200,
+        b"XYZ1234" * 300,
+        # Boundary around LZFSE_ENCODE_LZVN_THRESHOLD (4096)
+        (b"Boundary test pattern 0123456789! " * 128)[:4095],
+        (b"Boundary test pattern 0123456789! " * 128)[:4096],
+        (b"Boundary test pattern 0123456789! " * 130)[:4100],
+        # Overlap match distances D=1, 2, 3, 7
+        b"X" * 5000,
+        b"XY" * 3000,
+        b"ABC" * 2500,
+        b"1234567" * 1500,
+        # Structured binary with varying entropy
+        bytes((i * 17) & 0xFF for i in range(20000)),
+        # Large multi-block mixed compressible + incompressible (produces bvx2 + bvx-)
+        (b"Compressible header text repeated! " * 4000)
+        + rng.randbytes(40000)
+        + (b"Tail compressible text repeated! " * 4000),
+        # Multi-block with >64K content and cross-block matches
+        b"".join(
+            f"Record-{i:05d}: payload={i % 97:02d}; ".encode()
+            for i in range(12000)
+        ),
+    ]
+
+    for raw in cases:
+        compressed = ref_encode(raw)
+        observed_magics.update(extract_block_magics(compressed))
+        assert decompress(compressed) == raw
+
+    assert {b"bvx-", b"bvxn", b"bvx2", b"bvx$"}.issubset(observed_magics)
+
+
+@pytest.mark.skipif(not HAS_REF_BIN, reason="Reference C binary not available")
+def test_reference_bvx2_converted_to_bvx1() -> None:
+    raw = (b"Alpha Beta Gamma Delta Epsilon Zeta Eta Theta " * 500) + bytes(
+        (i % 29) for i in range(8000)
+    )
+    compressed = ref_encode(raw)
+    magics = extract_block_magics(compressed)
+    assert magics == [b"bvx2", b"bvx$"]
+    v1_stream = bvx2_to_bvx1_stream(compressed)
+    assert ref_decode(v1_stream) == raw
+    assert decompress(v1_stream) == raw
+
+
+@pytest.mark.skipif(not HAS_REF_BIN, reason="Reference C binary not available")
+def test_lzvn_all_opcodes_and_cross_block() -> None:
+    """Exercise sml_l, lrg_l, sml_d, med_d, lrg_d, pre_d, sml_m, lrg_m, nop, eos."""
+    # First block emits 300 bytes uncompressed ("A" * 290 + "0123456789") so LZVN can
+    # reference cross-block distances (e.g. D=300, D=310, etc.) as well as intra-block.
+    block1_raw = b"A" * 290 + b"0123456789"
+    block1 = b"bvx-" + struct.pack("<I", len(block1_raw)) + block1_raw
+
+    # Build LZVN payload:
+    lzvn = bytearray()
+    # 1. sml_l (L=5): 0xE5 + "HELLO"
+    lzvn += bytes([0xE5]) + b"HELLO"
+    # 2. nop (0x0E and 0x16)
+    lzvn += bytes([0x0E, 0x16])
+    # 3. lrg_l (L=20 -> 16 + 4): 0xE0, 0x04, 20 bytes "0123456789abcdefghij"
+    lzvn += bytes([0xE0, 4]) + b"0123456789abcdefghij"
+    # 4. sml_d (L=2, M=4 -> M_field=1, D=5): opc = (2<<6)|(1<<3)|0 = 0x88, byte1 = 5, lit="!!"
+    lzvn += bytes([0x88, 5]) + b"!!"
+    # 5. pre_d (L=1, M=3 -> M_field=0, reuse D=5): opc = (1<<6)|(0<<3)|6 = 0x46, lit="?"
+    lzvn += bytes([0x46]) + b"?"
+    # 6. sml_m (M=4, reuse D=5): 0xF4
+    lzvn += bytes([0xF4])
+    # 7. lrg_m (M=18 -> 16 + 2, reuse D=5): 0xF0, 2 (overlapping copy since D=5 < M=18!)
+    lzvn += bytes([0xF0, 2])
+    # 8. med_d (L=2, M=7 -> M_field=4 -> (1<<2)|0, D=12 -> 12<<2 = 48):
+    #    opc = 0xA0 | (2<<3) | 1 = 0xB1; opc23 = (12<<2) | 0 = 48 = 0x0030; lit="XY"
+    lzvn += bytes([0xB1, 0x30, 0x00]) + b"XY"
+    # 9. lrg_d (L=1, M=5 -> M_field=2, D=350 -> cross-block into block1!):
+    #    opc = (1<<6)|(2<<3)|7 = 0x57; D=350 = 0x015E LE; lit="Z"
+    lzvn += bytes([0x57, 0x5E, 0x01]) + b"Z"
+    # 10. eos (8 bytes): 0x06 + 7 zero bytes
+    lzvn += bytes([0x06]) + b"\x00" * 7
+
+    # Compute expected output size by decoding with reference binary
+    # First get n_raw by simulating or using a big enough raw header; actually let's calculate:
+    # 5 + 20 + (2+4) + (1+3) + 4 + 18 + (2+7) + (1+5) = 5 + 20 + 6 + 4 + 4 + 18 + 9 + 6 = 72
+    n_raw_lzvn = 72
+    block2 = b"bvxn" + struct.pack("<II", n_raw_lzvn, len(lzvn)) + bytes(lzvn)
+    stream = block1 + block2 + b"bvx$"
+
+    expected = ref_decode(stream)
+    assert len(expected) == len(block1_raw) + n_raw_lzvn
+    assert decompress(stream) == expected
+
+
+@pytest.mark.skipif(not HAS_REF_BIN, reason="Reference C binary not available")
+def test_1mb_performance_and_correctness() -> None:
+    chunk = (
+        b"0123456789abcdef" * 4
+        + b"The quick brown fox jumps over the lazy dog.\n" * 8
+    )
+    raw = (chunk * ((1024 * 1024) // len(chunk) + 1))[: 1024 * 1024]
+    compressed = ref_encode(raw)
+
+    t0 = time.perf_counter()
+    out = decompress(compressed)
+    elapsed = time.perf_counter() - t0
+
+    assert out == raw
+    assert elapsed < 5.0
+
+
+@pytest.mark.parametrize(
+    "bad_input",
+    [
+        b"",
+        b"bvx",
+        b"XXXX",
+        b"bvx-",
+        b"bvx-\x05\x00\x00\x00abc",
+        b"bvx-\x00\x00\x00\x00",  # missing bvx$
+        b"bvxn",
+        b"bvxn\x01\x00\x00\x00\x00\x00\x00\x00bvx$",  # empty lzvn payload
+        b"bvxn\x04\x00\x00\x00\x08\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00bvx$",  # n_raw mismatch
+        b"bvxn\x04\x00\x00\x00\x09\x00\x00\x00\x70\x06\x00\x00\x00\x00\x00\x00\x00bvx$",  # udef opcode 0x70
+        b"bvxn\x04\x00\x00\x00\x0a\x00\x00\x00\x46\x06\x00\x00\x00\x00\x00\x00\x00\x00bvx$",  # pre_d with D=0
+        b"bvx1" + b"\x00" * 100,  # truncated v1 header
+        b"bvx2" + b"\x00" * 10,  # truncated v2 header
+    ],
+)
+def test_malformed_and_truncated_inputs(bad_input: bytes) -> None:
+    with pytest.raises(LZFSEError):
+        decompress(bad_input)
+
+
+def test_truncated_valid_streams() -> None:
+    for vec in (VEC_UNCOMPRESSED, VEC_LZVN, VEC_V2):
+        for cut in (1, 4, 8, 12, len(vec) // 2, len(vec) - 1):
+            with pytest.raises(LZFSEError):
+                decompress(vec[:cut])
+
+
+def test_corrupt_header_fields_raise_lzfse_error() -> None:
+    # Corrupt v2 header_size to be smaller than 32
+    bad_v2 = bytearray(VEC_V2)
+    struct.pack_into("<I", bad_v2, 24, 16)
+    with pytest.raises(LZFSEError):
+        decompress(bad_v2)
+
+    # Corrupt v2 n_literals > 40000
+    bad_v2 = bytearray(VEC_V2)
+    v0 = struct.unpack_from("<Q", bad_v2, 8)[0]
+    v0 = (v0 & ~0xFFFFF) | 40001
+    struct.pack_into("<Q", bad_v2, 8, v0)
+    with pytest.raises(LZFSEError):
+        decompress(bad_v2)
+
+    # Corrupt v1 frequency sum > nstates
+    bad_v1 = bytearray(bvx2_to_bvx1_stream(VEC_V2))
+    # l_freq[0] is at offset 50
+    struct.pack_into("<H", bad_v1, 50, 65)
+    with pytest.raises(LZFSEError):
+        decompress(bad_v1)
+
+    # Corrupt LZVN trailing garbage / unconsumed bytes
+    bad_lzvn = bytearray(VEC_LZVN)
+    # Increase n_payload_bytes by 1 and insert a byte before bvx$
+    n_payload = struct.unpack_from("<I", bad_lzvn, 8)[0]
+    struct.pack_into("<I", bad_lzvn, 8, n_payload + 1)
+    bad_lzvn = bad_lzvn[:-4] + b"\x00bvx$"
+    with pytest.raises(LZFSEError):
+        decompress(bad_lzvn)
