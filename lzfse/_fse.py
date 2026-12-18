@@ -8,6 +8,14 @@ from typing import Union
 BufferLike = Union[bytes, bytearray, memoryview]
 
 
+def as_byte_view(data: BufferLike) -> memoryview:
+    """Return a 1-D C-contiguous unsigned byte memoryview over a buffer-like object."""
+    mv = memoryview(data)
+    if mv.ndim != 1 or mv.format != "B" or not mv.c_contiguous:
+        return memoryview(mv.tobytes())
+    return mv
+
+
 class LZFSEError(ValueError):
     """Raised when LZFSE compressed data is invalid or truncated."""
 

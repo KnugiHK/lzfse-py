@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ._fse import BufferLike, LZFSEError
+from ._fse import BufferLike, LZFSEError, as_byte_view
 
 _OPC_SML_D = 0
 _OPC_MED_D = 1
@@ -74,13 +74,17 @@ def decode_lzvn(
     src_start: int,
     src_end: int,
     dst: bytearray,
-    n_raw_bytes: int,
+    n_raw_bytes: int | None,
+    *,
+    max_dst_len: int | None = None,
 ) -> None:
-    """Decode an LZVN-compressed block from src[src_start:src_end] into dst."""
-    if src_start >= src_end or n_raw_bytes == 0:
+    """Decode an LZVN-compressed block or raw stream from src[src_start:src_end] into dst."""
+    if src_start >= src_end or (n_raw_bytes is not None and n_raw_bytes == 0):
         raise LZFSEError("Invalid empty LZVN block")
+    if max_dst_len is not None and len(dst) >= max_dst_len:
+        return
 
-    dst_limit = len(dst) + n_raw_bytes
+    dst_limit = None if n_raw_bytes is None else len(dst) + n_raw_bytes
     p = src_start
     d = 0
     end_of_stream = False
@@ -91,68 +95,53 @@ def decode_lzvn(
         rem = src_end - p
         kind = opc_table[opc]
 
-        if kind == _OPC_SML_D:
-            lit_len = (opc >> 6) & 3
-            match_len = ((opc >> 3) & 7) + 3
-            if rem <= 2 + lit_len:
-                raise LZFSEError("Truncated LZVN small-distance instruction")
-            d = ((opc & 7) << 8) | src[p + 1]
-            p += 2
-            if lit_len:
-                if len(dst) + lit_len > dst_limit:
-                    raise LZFSEError("LZVN literal exceeds block raw byte count")
-                dst.extend(src[p : p + lit_len])
-                p += lit_len
-            if d <= 0 or d > len(dst) or len(dst) + match_len > dst_limit:
-                raise LZFSEError("LZVN match out of bounds")
-            copy_match(dst, d, match_len)
+        if kind <= _OPC_PRE_D:
+            if kind == _OPC_SML_D:
+                lit_len = (opc >> 6) & 3
+                match_len = ((opc >> 3) & 7) + 3
+                if rem <= 2 + lit_len:
+                    raise LZFSEError("Truncated LZVN small-distance instruction")
+                d = ((opc & 7) << 8) | src[p + 1]
+                p += 2
+            elif kind == _OPC_MED_D:
+                lit_len = (opc >> 3) & 3
+                if rem <= 3 + lit_len:
+                    raise LZFSEError("Truncated LZVN medium-distance instruction")
+                opc23 = src[p + 1] | (src[p + 2] << 8)
+                match_len = (((opc & 7) << 2) | (opc23 & 3)) + 3
+                d = opc23 >> 2
+                p += 3
+            elif kind == _OPC_LRG_D:
+                lit_len = (opc >> 6) & 3
+                match_len = ((opc >> 3) & 7) + 3
+                if rem <= 3 + lit_len:
+                    raise LZFSEError("Truncated LZVN large-distance instruction")
+                d = src[p + 1] | (src[p + 2] << 8)
+                p += 3
+            else:
+                lit_len = (opc >> 6) & 3
+                match_len = ((opc >> 3) & 7) + 3
+                if rem <= 1 + lit_len:
+                    raise LZFSEError("Truncated LZVN previous-distance instruction")
+                p += 1
 
-        elif kind == _OPC_MED_D:
-            lit_len = (opc >> 3) & 3
-            if rem <= 3 + lit_len:
-                raise LZFSEError("Truncated LZVN medium-distance instruction")
-            opc23 = src[p + 1] | (src[p + 2] << 8)
-            match_len = (((opc & 7) << 2) | (opc23 & 3)) + 3
-            d = opc23 >> 2
-            p += 3
             if lit_len:
-                if len(dst) + lit_len > dst_limit:
+                if dst_limit is not None and len(dst) + lit_len > dst_limit:
                     raise LZFSEError("LZVN literal exceeds block raw byte count")
+                if max_dst_len is not None and len(dst) + lit_len >= max_dst_len:
+                    dst.extend(src[p : p + (max_dst_len - len(dst))])
+                    return
                 dst.extend(src[p : p + lit_len])
                 p += lit_len
-            if d <= 0 or d > len(dst) or len(dst) + match_len > dst_limit:
+            if (
+                d <= 0
+                or d > len(dst)
+                or (dst_limit is not None and len(dst) + match_len > dst_limit)
+            ):
                 raise LZFSEError("LZVN match out of bounds")
-            copy_match(dst, d, match_len)
-
-        elif kind == _OPC_LRG_D:
-            lit_len = (opc >> 6) & 3
-            match_len = ((opc >> 3) & 7) + 3
-            if rem <= 3 + lit_len:
-                raise LZFSEError("Truncated LZVN large-distance instruction")
-            d = src[p + 1] | (src[p + 2] << 8)
-            p += 3
-            if lit_len:
-                if len(dst) + lit_len > dst_limit:
-                    raise LZFSEError("LZVN literal exceeds block raw byte count")
-                dst.extend(src[p : p + lit_len])
-                p += lit_len
-            if d <= 0 or d > len(dst) or len(dst) + match_len > dst_limit:
-                raise LZFSEError("LZVN match out of bounds")
-            copy_match(dst, d, match_len)
-
-        elif kind == _OPC_PRE_D:
-            lit_len = (opc >> 6) & 3
-            match_len = ((opc >> 3) & 7) + 3
-            if rem <= 1 + lit_len:
-                raise LZFSEError("Truncated LZVN previous-distance instruction")
-            p += 1
-            if lit_len:
-                if len(dst) + lit_len > dst_limit:
-                    raise LZFSEError("LZVN literal exceeds block raw byte count")
-                dst.extend(src[p : p + lit_len])
-                p += lit_len
-            if d <= 0 or d > len(dst) or len(dst) + match_len > dst_limit:
-                raise LZFSEError("LZVN match out of bounds")
+            if max_dst_len is not None and len(dst) + match_len >= max_dst_len:
+                copy_match(dst, d, max_dst_len - len(dst))
+                return
             copy_match(dst, d, match_len)
 
         elif kind == _OPC_SML_M:
@@ -160,8 +149,15 @@ def decode_lzvn(
                 raise LZFSEError("Truncated LZVN small-match instruction")
             match_len = opc & 0x0F
             p += 1
-            if d <= 0 or d > len(dst) or len(dst) + match_len > dst_limit:
+            if (
+                d <= 0
+                or d > len(dst)
+                or (dst_limit is not None and len(dst) + match_len > dst_limit)
+            ):
                 raise LZFSEError("LZVN match out of bounds")
+            if max_dst_len is not None and len(dst) + match_len >= max_dst_len:
+                copy_match(dst, d, max_dst_len - len(dst))
+                return
             copy_match(dst, d, match_len)
 
         elif kind == _OPC_LRG_M:
@@ -169,16 +165,26 @@ def decode_lzvn(
                 raise LZFSEError("Truncated LZVN large-match instruction")
             match_len = src[p + 1] + 16
             p += 2
-            if d <= 0 or d > len(dst) or len(dst) + match_len > dst_limit:
+            if (
+                d <= 0
+                or d > len(dst)
+                or (dst_limit is not None and len(dst) + match_len > dst_limit)
+            ):
                 raise LZFSEError("LZVN match out of bounds")
+            if max_dst_len is not None and len(dst) + match_len >= max_dst_len:
+                copy_match(dst, d, max_dst_len - len(dst))
+                return
             copy_match(dst, d, match_len)
 
         elif kind == _OPC_SML_L:
             lit_len = opc & 0x0F
             if rem <= 1 + lit_len:
                 raise LZFSEError("Truncated LZVN small-literal instruction")
-            if len(dst) + lit_len > dst_limit:
+            if dst_limit is not None and len(dst) + lit_len > dst_limit:
                 raise LZFSEError("LZVN literal exceeds block raw byte count")
+            if max_dst_len is not None and len(dst) + lit_len >= max_dst_len:
+                dst.extend(src[p + 1 : p + 1 + (max_dst_len - len(dst))])
+                return
             dst.extend(src[p + 1 : p + 1 + lit_len])
             p += 1 + lit_len
 
@@ -188,8 +194,11 @@ def decode_lzvn(
             lit_len = src[p + 1] + 16
             if rem <= 2 + lit_len:
                 raise LZFSEError("Truncated LZVN large-literal instruction")
-            if len(dst) + lit_len > dst_limit:
+            if dst_limit is not None and len(dst) + lit_len > dst_limit:
                 raise LZFSEError("LZVN literal exceeds block raw byte count")
+            if max_dst_len is not None and len(dst) + lit_len >= max_dst_len:
+                dst.extend(src[p + 2 : p + 2 + (max_dst_len - len(dst))])
+                return
             dst.extend(src[p + 2 : p + 2 + lit_len])
             p += 2 + lit_len
 
@@ -208,7 +217,11 @@ def decode_lzvn(
         else:
             raise LZFSEError(f"Undefined LZVN opcode: 0x{opc:02x}")
 
-    if not end_of_stream or p != src_end or len(dst) != dst_limit:
+    if (
+        not end_of_stream
+        or p != src_end
+        or (dst_limit is not None and len(dst) != dst_limit)
+    ):
         raise LZFSEError("Invalid LZVN block termination or byte count mismatch")
 
 
@@ -456,3 +469,17 @@ def encode_lzvn(src: bytes) -> bytes:
 
     out.extend(b"\x06\x00\x00\x00\x00\x00\x00\x00")
     return bytes(out)
+
+
+def lzvn_compress(data: BufferLike) -> bytes:
+    """Compress data into a standalone raw LZVN stream ending with EOS."""
+    mv = memoryview(data)
+    return encode_lzvn(mv.tobytes())
+
+
+def lzvn_decompress(data: BufferLike) -> bytes:
+    """Decompress a standalone raw LZVN stream and return the uncompressed bytes."""
+    mv = as_byte_view(data)
+    dst = bytearray()
+    decode_lzvn(mv, 0, len(mv), dst, None)
+    return bytes(dst)

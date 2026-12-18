@@ -176,8 +176,16 @@ def test_public_exports() -> None:
     assert hasattr(lzfse, "compress")
     assert hasattr(lzfse, "decompress")
     assert hasattr(lzfse, "LZFSEError")
+    assert hasattr(lzfse, "lzvn_compress")
+    assert hasattr(lzfse, "lzvn_decompress")
     assert issubclass(LZFSEError, ValueError)
-    assert lzfse.__all__ == ["compress", "decompress", "LZFSEError"]
+    assert lzfse.__all__ == [
+        "LZFSEError",
+        "compress",
+        "decompress",
+        "lzvn_compress",
+        "lzvn_decompress",
+    ]
 
 
 def test_input_buffer_types() -> None:
@@ -552,3 +560,84 @@ def test_compress_decoded_by_reference_c() -> None:
     for raw in cases:
         compressed = compress(raw)
         assert ref_decode(compressed) == raw
+
+
+def test_decompress_max_length() -> None:
+    # max_length=0 returns b"" without parsing/validating input bytes
+    assert decompress(b"", max_length=0) == b""
+    assert decompress(b"XXXX", max_length=0) == b""
+    assert decompress(VEC_V2, max_length=0) == b""
+
+    # Non-buffer input still raises TypeError even with max_length=0
+    with pytest.raises(TypeError):
+        decompress("bvx$", max_length=0)  # type: ignore[arg-type]
+
+    # Validation errors checked before input parsing
+    for bad_limit in (-1, -100):
+        with pytest.raises(ValueError):
+            decompress(b"invalid", max_length=bad_limit)
+    for bad_type in (True, False, 1.5, "10"):
+        with pytest.raises(TypeError):
+            decompress(b"invalid", max_length=bad_type)  # type: ignore[arg-type]
+
+    # Raw (bvx-), LZVN (bvxn), v1 (bvx1), and v2 (bvx2) blocks at multiple bounds
+    v1_stream = bvx2_to_bvx1_stream(VEC_V2)
+    vectors = [
+        (VEC_UNCOMPRESSED, VEC_UNCOMPRESSED_RAW),
+        (VEC_LZVN, VEC_LZVN_RAW),
+        (v1_stream, VEC_V2_RAW),
+        (VEC_V2, VEC_V2_RAW),
+    ]
+    for encoded, raw in vectors:
+        assert decompress(encoded, max_length=1) == raw[:1]
+        assert decompress(encoded, max_length=len(raw) // 2) == raw[: len(raw) // 2]
+        assert decompress(encoded, max_length=len(raw)) == raw
+        assert decompress(encoded, max_length=len(raw) + 500) == raw
+
+    # Empty stream with positive max_length
+    assert decompress(VEC_EMPTY, max_length=10) == b""
+
+    # Raw block exceeding max_length, including truncated tail after limit
+    raw_payload = b"0123456789ABCDEF" * 4
+    raw_stream = b"bvx-" + struct.pack("<I", len(raw_payload)) + raw_payload + b"bvx$"
+    assert decompress(raw_stream, max_length=10) == raw_payload[:10]
+    truncated_raw = b"bvx-" + struct.pack("<I", len(raw_payload)) + raw_payload[:12]
+    assert decompress(truncated_raw, max_length=10) == raw_payload[:10]
+    with pytest.raises(LZFSEError):
+        decompress(truncated_raw, max_length=20)
+
+    # Multi-block cross-block stream: truncate after first block vs beyond it
+    block1 = b"bvx-" + struct.pack("<I", 20) + b"A" * 20
+    multi_valid = compress(
+        (b"Block1-header-" * 1000) + b"!" * 10 + (b"Block1-header-" * 1000)
+    )
+    multi_raw = decompress(multi_valid)
+    assert decompress(multi_valid, max_length=17) == multi_raw[:17]
+    assert decompress(multi_valid, max_length=len(multi_raw) - 5) == multi_raw[:-5]
+
+    # Truncated multi-block stream: limit reached in complete block 1 succeeds without bvx$
+    b1_stream = b"bvx-" + struct.pack("<I", 20) + b"0123456789abcdefghij"
+    assert decompress(b1_stream, max_length=15) == b"0123456789abcde"
+    assert decompress(b1_stream, max_length=20) == b"0123456789abcdefghij"
+    with pytest.raises(LZFSEError):
+        decompress(b1_stream, max_length=21)
+
+    # Cross-block LZVN followed by truncated third block
+    cross_stream = block1 + VEC_LZVN[:-4] + b"bvx$"
+    cross_raw = decompress(cross_stream)
+    assert decompress(cross_stream[:-4], max_length=len(cross_raw)) == cross_raw
+    with pytest.raises(LZFSEError):
+        decompress(cross_stream[:-4], max_length=len(cross_raw) + 1)
+
+    # Truncated bvxn where output reaches max_length before truncation point
+    bvxn_trunc = VEC_LZVN[:-4]  # missing bvx$, payload intact
+    assert decompress(bvxn_trunc, max_length=5) == VEC_LZVN_RAW[:5]
+    assert decompress(bvxn_trunc, max_length=len(VEC_LZVN_RAW)) == VEC_LZVN_RAW
+    with pytest.raises(LZFSEError):
+        decompress(bvxn_trunc, max_length=len(VEC_LZVN_RAW) + 1)
+
+    # Truncated bvxn payload mid-stream: prefix up to max_length still succeeds
+    bvxn_mid_trunc = VEC_LZVN[:-14]
+    assert decompress(bvxn_mid_trunc, max_length=8) == VEC_LZVN_RAW[:8]
+    with pytest.raises(LZFSEError):
+        decompress(bvxn_mid_trunc, max_length=len(VEC_LZVN_RAW))

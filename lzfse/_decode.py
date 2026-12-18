@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Sequence
 
 from ._fse import (
     BufferLike,
     FSEInStream,
     LZFSEError,
+    as_byte_view,
     check_freq,
     init_decoder_table,
     init_value_decoder_table,
@@ -65,6 +67,7 @@ _FREQ_VALUE = (
     0, 2, 1, 6, 0, 3, 1, -1, 0, 2, 1, 7, 0, 3, 1, -1,
 )
 
+_V1_PREFIX_STRUCT = struct.Struct("<7I")
 _V1_HEADER_STRUCT = struct.Struct("<7Ii4Hi3H20H20H64H256H2x")
 _V2_PREFIX_STRUCT = struct.Struct("<IIQQQ")
 
@@ -228,8 +231,44 @@ def _parse_v2_header(
     )
 
 
+def _validate_lzfse_header(
+    n_literals: int,
+    n_matches: int,
+    literal_state: tuple[int, int, int, int],
+    l_state: int,
+    m_state: int,
+    d_state: int,
+    l_freq: Sequence[int],
+    m_freq: Sequence[int],
+    d_freq: Sequence[int],
+    literal_freq: Sequence[int],
+) -> None:
+    if (
+        n_literals > _LITERALS_PER_BLOCK
+        or n_matches > _MATCHES_PER_BLOCK
+        or literal_state[0] >= _LITERAL_STATES
+        or literal_state[1] >= _LITERAL_STATES
+        or literal_state[2] >= _LITERAL_STATES
+        or literal_state[3] >= _LITERAL_STATES
+        or l_state >= _L_STATES
+        or m_state >= _M_STATES
+        or d_state >= _D_STATES
+        or not check_freq(l_freq, _L_STATES)
+        or not check_freq(m_freq, _M_STATES)
+        or not check_freq(d_freq, _D_STATES)
+        or not check_freq(literal_freq, _LITERAL_STATES)
+    ):
+        raise LZFSEError("Invalid LZFSE block header parameters")
+
+
 def _decode_lzfse_block(
-    src: BufferLike, pos: int, src_len: int, dst: bytearray, is_v2: bool
+    src: BufferLike,
+    pos: int,
+    src_len: int,
+    dst: bytearray,
+    is_v2: bool,
+    *,
+    max_dst_len: int | None = None,
 ) -> int:
     if is_v2:
         (
@@ -276,22 +315,18 @@ def _decode_lzfse_block(
     if lmd_end > src_len:
         raise LZFSEError("Truncated LZFSE block payload")
 
-    if (
-        n_literals > _LITERALS_PER_BLOCK
-        or n_matches > _MATCHES_PER_BLOCK
-        or literal_state[0] >= _LITERAL_STATES
-        or literal_state[1] >= _LITERAL_STATES
-        or literal_state[2] >= _LITERAL_STATES
-        or literal_state[3] >= _LITERAL_STATES
-        or l_state >= _L_STATES
-        or m_state >= _M_STATES
-        or d_state >= _D_STATES
-        or not check_freq(l_freq, _L_STATES)
-        or not check_freq(m_freq, _M_STATES)
-        or not check_freq(d_freq, _D_STATES)
-        or not check_freq(literal_freq, _LITERAL_STATES)
-    ):
-        raise LZFSEError("Invalid LZFSE block header parameters")
+    _validate_lzfse_header(
+        n_literals,
+        n_matches,
+        literal_state,
+        l_state,
+        m_state,
+        d_state,
+        l_freq,
+        m_freq,
+        d_freq,
+        literal_freq,
+    )
 
     lit_k, lit_sym, lit_delta = init_decoder_table(_LITERAL_STATES, literal_freq)
     l_tbits, l_vbits, l_vmask, l_delta, l_vbase = init_value_decoder_table(
@@ -360,22 +395,42 @@ def _decode_lzfse_block(
             raise LZFSEError("Invalid match distance in LZFSE block")
 
         if l_val:
+            if max_dst_len is not None and len(dst) + l_val >= max_dst_len:
+                dst.extend(literals[lit_pos : lit_pos + (max_dst_len - len(dst))])
+                return lmd_end
             dst.extend(literals[lit_pos : lit_pos + l_val])
             lit_pos += l_val
 
         if m_val:
+            if max_dst_len is not None and len(dst) + m_val >= max_dst_len:
+                copy_match(dst, d_val, max_dst_len - len(dst))
+                return lmd_end
             copy_match(dst, d_val, m_val)
 
     return lmd_end
 
 
-def decompress(data: BufferLike) -> bytes:
-    """Decompress LZFSE-encoded bytes and return the uncompressed payload."""
-    mv = memoryview(data)
-    if mv.ndim != 1 or mv.format != "B" or not mv.c_contiguous:
-        mv = memoryview(bytes(data))
+def decompress(
+    data: BufferLike,
+    *,
+    max_length: int | None = None,
+) -> bytes:
+    """Decompress LZFSE-encoded bytes and return the uncompressed payload.
 
-    src = mv
+    If ``max_length`` is given, stop once at least ``max_length`` bytes have
+    been produced and return exactly ``max_length`` bytes without requiring
+    the remainder of the stream.
+    """
+    if max_length is not None:
+        if isinstance(max_length, bool) or not isinstance(max_length, int):
+            raise TypeError("max_length must be an int or None")
+        if max_length < 0:
+            raise ValueError("max_length must be non-negative")
+
+    src = as_byte_view(data)
+    if max_length == 0:
+        return b""
+
     src_len = len(src)
     pos = 0
     dst = bytearray()
@@ -394,6 +449,12 @@ def decompress(data: BufferLike) -> bytes:
                 raise LZFSEError("Truncated uncompressed block header")
             n_raw = int.from_bytes(src[pos + 4 : pos + 8], "little")
             data_start = pos + 8
+            if max_length is not None and len(dst) + n_raw >= max_length:
+                need = max_length - len(dst)
+                if data_start + need > src_len:
+                    raise LZFSEError("Truncated uncompressed block payload")
+                dst.extend(src[data_start : data_start + need])
+                return bytes(dst)
             data_end = data_start + n_raw
             if data_end > src_len:
                 raise LZFSEError("Truncated uncompressed block payload")
@@ -407,16 +468,34 @@ def decompress(data: BufferLike) -> bytes:
             n_payload = int.from_bytes(src[pos + 8 : pos + 12], "little")
             payload_start = pos + 12
             payload_end = payload_start + n_payload
-            if payload_end > src_len:
-                raise LZFSEError("Truncated LZVN block payload")
-            decode_lzvn(src, payload_start, payload_end, dst, n_raw)
+            if max_length is not None and len(dst) + n_raw >= max_length:
+                decode_lzvn(
+                    src,
+                    payload_start,
+                    min(payload_end, src_len),
+                    dst,
+                    n_raw,
+                    max_dst_len=max_length,
+                )
+                if len(dst) >= max_length:
+                    return bytes(dst[:max_length])
+            else:
+                if payload_end > src_len:
+                    raise LZFSEError("Truncated LZVN block payload")
+                decode_lzvn(src, payload_start, payload_end, dst, n_raw)
             pos = payload_end
 
-        elif magic == _MAGIC_COMPRESSED_V1:
-            pos = _decode_lzfse_block(src, pos, src_len, dst, is_v2=False)
-
-        elif magic == _MAGIC_COMPRESSED_V2:
-            pos = _decode_lzfse_block(src, pos, src_len, dst, is_v2=True)
+        elif magic in (_MAGIC_COMPRESSED_V1, _MAGIC_COMPRESSED_V2):
+            pos = _decode_lzfse_block(
+                src,
+                pos,
+                src_len,
+                dst,
+                is_v2=(magic == _MAGIC_COMPRESSED_V2),
+                max_dst_len=max_length,
+            )
+            if max_length is not None and len(dst) >= max_length:
+                return bytes(dst[:max_length])
 
         else:
             raise LZFSEError(f"Unknown LZFSE block magic: 0x{magic:08x}")
