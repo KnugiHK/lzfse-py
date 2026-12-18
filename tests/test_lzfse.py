@@ -173,16 +173,20 @@ def test_standalone_bvx1_vector() -> None:
 
 
 def test_public_exports() -> None:
+    assert hasattr(lzfse, "BlockInfo")
     assert hasattr(lzfse, "compress")
     assert hasattr(lzfse, "decompress")
+    assert hasattr(lzfse, "iter_blocks")
     assert hasattr(lzfse, "LZFSEError")
     assert hasattr(lzfse, "lzvn_compress")
     assert hasattr(lzfse, "lzvn_decompress")
     assert issubclass(LZFSEError, ValueError)
     assert lzfse.__all__ == [
+        "BlockInfo",
         "LZFSEError",
         "compress",
         "decompress",
+        "iter_blocks",
         "lzvn_compress",
         "lzvn_decompress",
     ]
