@@ -173,23 +173,42 @@ def test_standalone_bvx1_vector() -> None:
 
 
 def test_public_exports() -> None:
-    assert hasattr(lzfse, "BlockInfo")
-    assert hasattr(lzfse, "compress")
-    assert hasattr(lzfse, "decompress")
-    assert hasattr(lzfse, "iter_blocks")
-    assert hasattr(lzfse, "LZFSEError")
-    assert hasattr(lzfse, "lzvn_compress")
-    assert hasattr(lzfse, "lzvn_decompress")
-    assert issubclass(LZFSEError, ValueError)
-    assert lzfse.__all__ == [
+    import typing
+
+    expected_all = [
         "BlockInfo",
+        "LZFSECompressor",
+        "LZFSEDecompressor",
         "LZFSEError",
         "compress",
+        "compress_file",
+        "compress_iter",
+        "compress_stream",
         "decompress",
+        "decompress_file",
+        "decompress_iter",
+        "decompress_stream",
         "iter_blocks",
         "lzvn_compress",
         "lzvn_decompress",
     ]
+    assert lzfse.__all__ == expected_all
+    for name in expected_all:
+        assert hasattr(lzfse, name)
+    assert issubclass(LZFSEError, ValueError)
+
+    # Verify type annotations resolve cleanly under Python 3.11+
+    for name in expected_all:
+        obj = getattr(lzfse, name)
+        if callable(obj) and not isinstance(obj, type):
+            typing.get_type_hints(obj)
+        elif isinstance(obj, type) and name != "LZFSEError":
+            if hasattr(obj, "__annotations__"):
+                typing.get_type_hints(obj)
+            for attr_name in ("compress", "decompress", "finish"):
+                method = getattr(obj, attr_name, None)
+                if method is not None:
+                    typing.get_type_hints(method)
 
 
 def test_input_buffer_types() -> None:
