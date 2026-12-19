@@ -178,4 +178,5 @@ def test_cli_subprocess_stdin_stdout_and_help(tmp_path: Path) -> None:
 
 def test_pyproject_script_entrypoint() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["name"] == "lzfse-py"
     assert pyproject["project"]["scripts"]["lzfse-py"] == "lzfse._cli:main"

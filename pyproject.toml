@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "lzfse"
+name = "lzfse-py"
 version = "0.1.0"
 description = "Pure-Python implementation of Apple's LZFSE compression and decompression algorithms"
 readme = "README.md"
