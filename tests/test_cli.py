@@ -355,3 +355,38 @@ def test_cli_max_output_mode_validation_and_default_cap(
         tracemalloc.stop()
     assert unlimited_out.stat().st_size == 408 * 262_144
     assert unlimited_peak < 8 * 1024 * 1024
+
+
+def test_cli_reader_errors_fd_cleanup_and_force_mode_preservation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+    import stat
+
+    # Output path is a directory with -f (must return 1 cleanly without leaking reader FD)
+    src = tmp_path / "input.txt"
+    src.write_bytes(b"hello lzfse")
+    out_dir = tmp_path / "outdir"
+    out_dir.mkdir()
+    assert main(["c", str(src), "-o", str(out_dir), "-f"]) == 1
+    assert "is a directory" in capsys.readouterr().err
+
+    if os.name == "posix":
+        # -f overwrite on existing regular file preserves its permissions
+        existing = tmp_path / "existing.lzfse"
+        existing.write_bytes(b"old")
+        os.chmod(existing, 0o640)
+        assert main(["c", str(src), "-o", str(existing), "-f"]) == 0
+        assert stat.S_IMODE(existing.stat().st_mode) == 0o640
+        assert decompress(existing.read_bytes()) == b"hello lzfse"
+
+        # Unreadable input file returns clean rc=1 error instead of unhandled PermissionError
+        if os.geteuid() != 0:
+            unreadable = tmp_path / "unreadable.txt"
+            unreadable.write_bytes(b"secret")
+            os.chmod(unreadable, 0)
+            try:
+                assert main(["c", str(unreadable)]) == 1
+                assert "error:" in capsys.readouterr().err
+            finally:
+                os.chmod(unreadable, 0o600)

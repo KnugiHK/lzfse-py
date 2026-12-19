@@ -236,6 +236,13 @@ def _prescan_stream_raw_size(reader: BinaryIO, max_output: int) -> None:
             pass
 
 
+def _open_reader(file_arg: str) -> contextlib.AbstractContextManager[BinaryIO]:
+    """Return a context manager yielding stdin or an opened input file."""
+    if file_arg == "-":
+        return contextlib.nullcontext(sys.stdin.buffer)
+    return open(file_arg, "rb")
+
+
 def _run_stream(
     mode: str,
     reader: BinaryIO,
@@ -297,18 +304,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"output file '{output_path}' already exists (use -f/--force to overwrite)"
             )
 
-    reader_cm = (
-        contextlib.nullcontext(sys.stdin.buffer)
-        if args.file == "-"
-        else open(args.file, "rb")
-    )
-
     tmp_path: Path | None = None
     created_path: Path | None = None
 
     try:
         if output_path is None:
-            with reader_cm as reader:
+            with _open_reader(args.file) as reader:
                 if args.mode == "d" and effective_max_output is not None:
                     _prescan_stream_raw_size(reader, effective_max_output)
                 _run_stream(
@@ -318,7 +319,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if not args.force:
-            with reader_cm as reader:
+            with _open_reader(args.file) as reader:
                 if args.mode == "d" and effective_max_output is not None:
                     _prescan_stream_raw_size(reader, effective_max_output)
                 with _open_output_file(output_path, overwrite=False) as writer:
@@ -329,7 +330,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             st = os.lstat(output_path)
         except FileNotFoundError:
-            with reader_cm as reader:
+            with _open_reader(args.file) as reader:
                 if args.mode == "d" and effective_max_output is not None:
                     _prescan_stream_raw_size(reader, effective_max_output)
                 with _open_output_file(output_path, overwrite=True) as writer:
@@ -343,18 +344,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _error(f"'{output_path}' is a directory")
 
         if stat.S_ISREG(st.st_mode):
-            with reader_cm as reader:
+            with _open_reader(args.file) as reader:
                 if args.mode == "d" and effective_max_output is not None:
                     _prescan_stream_raw_size(reader, effective_max_output)
                 tmp_path, writer = _open_temp_output(output_path)
                 with writer:
                     _run_stream(args.mode, reader, writer, effective_max_output)
+            os.chmod(tmp_path, stat.S_IMODE(st.st_mode))
             _check_not_symlink_for_replace(output_path)
             os.replace(tmp_path, output_path)
             tmp_path = None
             return 0
 
-        with reader_cm as reader:
+        with _open_reader(args.file) as reader:
             if args.mode == "d" and effective_max_output is not None:
                 _prescan_stream_raw_size(reader, effective_max_output)
             with _open_output_file(output_path, overwrite=True) as writer:
