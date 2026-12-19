@@ -123,6 +123,33 @@ pytest -v -m smoke
 pytest -v
 ```
 
+## Benchmarks
+
+A standalone, standard-library-only benchmark script is provided in [`scripts/benchmark.py`](scripts/benchmark.py). It is kept separate from `pytest` so CI correctness checks do not flake due to hardware variance.
+
+```bash
+# Run all reproducible synthetic workloads (repetitive text, random bytes, mixed records)
+python scripts/benchmark.py
+
+# Adjust trial count or filter workloads
+python scripts/benchmark.py --runs 7 --filter mixed
+```
+
+It reports compressed size, compression ratio, median elapsed time, throughput (MB/s, where `1 MB = 1,000,000 bytes`), and block types for both small (`2 KiB`) and multi-block (`256 KiB`) payloads.
+
+Sample pure-Python throughput expectations (measured on Python 3.13.5, Linux x86_64; actual numbers depend on CPU, Python version, and workload):
+
+| Workload | Ratio | Compress (MB/s) | Decompress (MB/s) | Blocks |
+| --- | ---: | ---: | ---: | --- |
+| `repetitive_text_2k` | 0.044 | ~59 | ~237 | `1 (bvxn)` |
+| `repetitive_text_256k` | 0.001 | ~271 | ~617 | `1 (bvx2)` |
+| `random_bytes_2k` | 1.006 | ~4.3 | ~1,600 | `1 (bvx-)` |
+| `random_bytes_256k` | 1.000 | ~1.6 | ~9,800 | `7 (bvx-)` |
+| `mixed_records_2k` | 0.579 | ~1.8 | ~24 | `1 (bvxn)` |
+| `mixed_records_256k` | 0.485 | ~1.6 | ~5.2 | `3 (bvx2)` |
+
+Because this is a pure-Python implementation, throughput on incompressible or high-entropy multi-block data is much lower than the reference C library; raw `bvx-` decompression is dominated by slice copying.
+
 ## Project Layout
 
 ```text
@@ -142,6 +169,8 @@ pytest -v
 │   ├── _lzvn.py
 │   ├── _stream.py
 │   └── py.typed
+├── scripts/
+│   └── benchmark.py
 ├── tests/
 │   ├── fixtures/lzfse_block.bin
 │   ├── test_blocks.py
