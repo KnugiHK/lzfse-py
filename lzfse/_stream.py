@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import struct
 from collections.abc import Iterable, Iterator
@@ -453,6 +454,30 @@ def decompress_stream(
         writer.write(tail)
 
 
+def _open_output_file(
+    path: str | os.PathLike[str],
+    *,
+    overwrite: bool,
+) -> BinaryIO:
+    """Open an output file while refusing to create or overwrite through symlinks."""
+    p = os.fspath(path)
+    if os.path.islink(p):
+        raise OSError(errno.ELOOP, "Refusing to write through symlink", p)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    flags |= os.O_TRUNC if overwrite else os.O_EXCL
+    fd = os.open(p, flags, 0o666)
+    try:
+        return os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def compress_file(
     src: str | os.PathLike[str],
     dst: str | os.PathLike[str],
@@ -461,8 +486,9 @@ def compress_file(
 ) -> None:
     """Compress file at src to dst using LZFSE."""
     _validate_chunk_size(chunk_size)
-    with open(src, "rb") as reader, open(dst, "wb") as writer:
-        compress_stream(reader, writer, chunk_size=chunk_size)
+    with open(src, "rb") as reader:
+        with _open_output_file(dst, overwrite=True) as writer:
+            compress_stream(reader, writer, chunk_size=chunk_size)
 
 
 def decompress_file(
@@ -475,7 +501,8 @@ def decompress_file(
     """Decompress LZFSE file at src to dst."""
     _validate_chunk_size(chunk_size)
     _validate_max_length(max_length)
-    with open(src, "rb") as reader, open(dst, "wb") as writer:
-        decompress_stream(
-            reader, writer, chunk_size=chunk_size, max_length=max_length
-        )
+    with open(src, "rb") as reader:
+        with _open_output_file(dst, overwrite=True) as writer:
+            decompress_stream(
+                reader, writer, chunk_size=chunk_size, max_length=max_length
+            )

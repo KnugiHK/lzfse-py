@@ -55,6 +55,9 @@ lzfse-py d file.lzfse
 lzfse-py c file -o compressed.bin -f
 lzfse-py d compressed.bin -o restored.bin
 
+# Enforce a maximum decompressed output size in bytes (exits non-zero if exceeded)
+lzfse-py d compressed.bin --max-output 1048576
+
 # Read from stdin / write to stdout using `-`
 lzfse-py c - < file > file.lzfse
 lzfse-py d - < file.lzfse > restored

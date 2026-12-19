@@ -180,3 +180,103 @@ def test_pyproject_script_entrypoint() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["name"] == "lzfse-py"
     assert pyproject["project"]["scripts"]["lzfse-py"] == "lzfse._cli:main"
+
+
+def test_cli_refuses_symlinks_live_and_dangling(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Decompress target symlink (live and dangling)
+    evil_lzfse = tmp_path / "evil.lzfse"
+    evil_lzfse.write_bytes(compress(b"decoded payload " * 10))
+    live_target = tmp_path / "secret.txt"
+    live_target.write_bytes(b"DO-NOT-OVERWRITE")
+    decomp_out = tmp_path / "evil"
+    decomp_out.symlink_to(live_target)
+
+    for extra_args in ([], ["-f"]):
+        assert main(["d", str(evil_lzfse), *extra_args]) == 1
+        assert "symlink" in capsys.readouterr().err.lower()
+        assert decomp_out.is_symlink()
+        assert live_target.read_bytes() == b"DO-NOT-OVERWRITE"
+
+    decomp_out.unlink()
+    dangling_target = tmp_path / "missing_decomp_target.txt"
+    decomp_out.symlink_to(dangling_target)
+    for extra_args in ([], ["-f"]):
+        assert main(["d", str(evil_lzfse), *extra_args]) == 1
+        assert "symlink" in capsys.readouterr().err.lower()
+        assert decomp_out.is_symlink()
+        assert not dangling_target.exists()
+
+    # Compress target symlink (live and dangling)
+    evil_txt = tmp_path / "evil.txt"
+    evil_txt.write_bytes(b"plaintext payload " * 10)
+    comp_out = tmp_path / "evil.txt.lzfse"
+    comp_out.symlink_to(live_target)
+
+    for extra_args in ([], ["-f"]):
+        assert main(["c", str(evil_txt), *extra_args]) == 1
+        assert "symlink" in capsys.readouterr().err.lower()
+        assert comp_out.is_symlink()
+        assert live_target.read_bytes() == b"DO-NOT-OVERWRITE"
+
+    comp_out.unlink()
+    dangling_comp_target = tmp_path / "missing_comp_target.lzfse"
+    comp_out.symlink_to(dangling_comp_target)
+    for extra_args in ([], ["-f"]):
+        assert main(["c", str(evil_txt), *extra_args]) == 1
+        assert "symlink" in capsys.readouterr().err.lower()
+        assert comp_out.is_symlink()
+        assert not dangling_comp_target.exists()
+
+
+def test_cli_max_output_streaming_and_cleanup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import struct
+
+    # Negative --max-output rejected
+    src_ok = tmp_path / "ok.lzfse"
+    src_ok.write_bytes(compress(b"hello world"))
+    assert main(["d", str(src_ok), "--max-output", "-1"]) == 1
+    assert "non-negative" in capsys.readouterr().err
+
+    # Within limit succeeds
+    ok_out = tmp_path / "ok.out"
+    assert main(["d", str(src_ok), "-o", str(ok_out), "--max-output", "11"]) == 0
+    assert ok_out.read_bytes() == b"hello world"
+
+    # ~100 KB -> ~13.55 MB amplifying stream fails with rc=1 and removes partial output
+    lzvn_payload = (
+        b"\xe1A\x00\x01" + (b"\xf0\xff" * 50000) + b"\x06\x00\x00\x00\x00\x00\x00\x00"
+    )
+    raw_len = 4 + 50000 * 271
+    bomb = b"bvxn" + struct.pack("<II", raw_len, len(lzvn_payload)) + lzvn_payload + b"bvx$"
+    bomb_path = tmp_path / "bomb.lzfse"
+    bomb_path.write_bytes(bomb)
+
+    new_out = tmp_path / "bomb.out"
+    assert main(["d", str(bomb_path), "-o", str(new_out), "--max-output", "4096"]) == 1
+    assert "exceeds max_length" in capsys.readouterr().err
+    assert not new_out.exists()
+
+    # With -f on an existing file, exceeding --max-output leaves existing file untouched
+    keep_out = tmp_path / "keep.out"
+    keep_out.write_bytes(b"original-content")
+    assert (
+        main(["d", str(bomb_path), "-o", str(keep_out), "-f", "--max-output", "4096"])
+        == 1
+    )
+    assert "exceeds max_length" in capsys.readouterr().err
+    assert keep_out.read_bytes() == b"original-content"
+
+    # Subprocess streaming mode check with --max-output
+    proc = subprocess.run(
+        [sys.executable, "-m", "lzfse", "d", "-", "--max-output", "4096"],
+        cwd=ROOT,
+        input=bomb,
+        capture_output=True,
+    )
+    assert proc.returncode == 1
+    assert b"exceeds max_length" in proc.stderr
+    assert len(proc.stdout) <= 4096

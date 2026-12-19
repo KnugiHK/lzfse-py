@@ -500,6 +500,42 @@ def test_compress_and_decompress_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         decompress_file(tmp_path / "missing.lzfse", never_created)
 
+    # Missing source file must not truncate an existing destination file
+    existing_dst = tmp_path / "existing.bin"
+    existing_dst.write_bytes(b"preserve-me")
+    with pytest.raises(FileNotFoundError):
+        compress_file(tmp_path / "missing.bin", existing_dst)
+    assert existing_dst.read_bytes() == b"preserve-me"
+    with pytest.raises(FileNotFoundError):
+        decompress_file(tmp_path / "missing.lzfse", existing_dst)
+    assert existing_dst.read_bytes() == b"preserve-me"
+
+    # Live and dangling symlinks at dst must be refused with ELOOP
+    import errno
+
+    sym_live = tmp_path / "dst_live"
+    sym_live.symlink_to(existing_dst)
+    with pytest.raises(OSError) as exc_c_live:
+        compress_file(src_file, sym_live)
+    assert exc_c_live.value.errno == errno.ELOOP
+    assert existing_dst.read_bytes() == b"preserve-me"
+    with pytest.raises(OSError) as exc_d_live:
+        decompress_file(comp_file, sym_live)
+    assert exc_d_live.value.errno == errno.ELOOP
+    assert existing_dst.read_bytes() == b"preserve-me"
+
+    missing_target = tmp_path / "dangling_target"
+    sym_dangling = tmp_path / "dst_dangling"
+    sym_dangling.symlink_to(missing_target)
+    with pytest.raises(OSError) as exc_c_dang:
+        compress_file(src_file, sym_dangling)
+    assert exc_c_dang.value.errno == errno.ELOOP
+    assert not missing_target.exists()
+    with pytest.raises(OSError) as exc_d_dang:
+        decompress_file(comp_file, sym_dangling)
+    assert exc_d_dang.value.errno == errno.ELOOP
+    assert not missing_target.exists()
+
 
 def test_streaming_max_length_validation_and_bounds(tmp_path: Path) -> None:
     # Validation errors on LZFSEDecompressor, decompress_iter (eager), decompress_stream, decompress_file

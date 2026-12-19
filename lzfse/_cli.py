@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
+import os
+import secrets
+import stat
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import BinaryIO
 
-from ._decode import decompress
-from ._encode import compress
 from ._fse import LZFSEError
+from ._stream import _open_output_file, compress_stream, decompress_stream
 
 PROG = "lzfse-py"
 LZFSE_SUFFIX = ".lzfse"
@@ -44,6 +49,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite output file if it already exists",
     )
+    parser.add_argument(
+        "--max-output",
+        type=int,
+        default=None,
+        metavar="BYTES",
+        help="Maximum decompressed output size in bytes (mode 'd' only)",
+    )
     return parser
 
 
@@ -77,9 +89,67 @@ def _error(message: str) -> int:
     return 1
 
 
+def _is_symlink_error(exc: OSError) -> bool:
+    """Return True if an OSError indicates a symlink refusal."""
+    return exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1))
+
+
+def _open_temp_output(target: Path) -> tuple[Path, BinaryIO]:
+    """Create a private sibling temp file without following symlinks."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    parent = target.parent
+    for _ in range(32):
+        tmp_path = parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp_path, flags, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            return tmp_path, os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            tmp_path.unlink(missing_ok=True)
+            raise
+    raise FileExistsError(f"failed to create temporary file in '{parent}'")
+
+
+def _check_not_symlink_for_replace(path: Path) -> None:
+    """Verify path is still not a symlink before replacing it."""
+    if path.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing to write through symlink", os.fspath(path))
+    if hasattr(os, "O_NOFOLLOW"):
+        fd = os.open(
+            path,
+            os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_BINARY", 0),
+        )
+        os.close(fd)
+
+
+def _run_stream(
+    mode: str,
+    reader: BinaryIO,
+    writer: BinaryIO,
+    max_output: int | None,
+) -> None:
+    """Stream compress or decompress from reader to writer."""
+    if mode == "c":
+        compress_stream(reader, writer)
+    else:
+        decompress_stream(reader, writer, max_length=max_output)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the lzfse-py CLI and return a process exit code."""
     args = _build_parser().parse_args(argv)
+
+    if args.max_output is not None and args.max_output < 0:
+        return _error("--max-output must be non-negative")
 
     if args.file != "-":
         input_path = Path(args.file)
@@ -93,39 +163,85 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         return _error(str(exc))
 
-    if output_path is not None and not args.force and output_path.exists():
-        return _error(
-            f"output file '{output_path}' already exists (use -f/--force to overwrite)"
-        )
+    if output_path is not None:
+        if output_path.is_symlink():
+            return _error(f"refusing to write through symlink '{output_path}'")
+        if not args.force and output_path.exists():
+            return _error(
+                f"output file '{output_path}' already exists (use -f/--force to overwrite)"
+            )
 
-    try:
-        data = (
-            sys.stdin.buffer.read()
-            if args.file == "-"
-            else Path(args.file).read_bytes()
-        )
-    except OSError as exc:
-        return _error(str(exc))
+    reader_cm = (
+        contextlib.nullcontext(sys.stdin.buffer)
+        if args.file == "-"
+        else open(args.file, "rb")
+    )
 
-    try:
-        result = compress(data) if args.mode == "c" else decompress(data)
-    except LZFSEError as exc:
-        return _error(str(exc))
+    tmp_path: Path | None = None
+    created_path: Path | None = None
 
     try:
         if output_path is None:
-            sys.stdout.buffer.write(result)
-            sys.stdout.buffer.flush()
-        elif args.force:
-            output_path.write_bytes(result)
-        else:
-            with output_path.open("xb") as fh:
-                fh.write(result)
+            with reader_cm as reader:
+                _run_stream(args.mode, reader, sys.stdout.buffer, args.max_output)
+                sys.stdout.buffer.flush()
+            return 0
+
+        if not args.force:
+            with reader_cm as reader:
+                with _open_output_file(output_path, overwrite=False) as writer:
+                    created_path = output_path
+                    _run_stream(args.mode, reader, writer, args.max_output)
+            return 0
+
+        try:
+            st = os.lstat(output_path)
+        except FileNotFoundError:
+            with reader_cm as reader:
+                with _open_output_file(output_path, overwrite=True) as writer:
+                    created_path = output_path
+                    _run_stream(args.mode, reader, writer, args.max_output)
+            return 0
+
+        if stat.S_ISLNK(st.st_mode):
+            return _error(f"refusing to write through symlink '{output_path}'")
+        if stat.S_ISDIR(st.st_mode):
+            return _error(f"'{output_path}' is a directory")
+
+        if stat.S_ISREG(st.st_mode):
+            with reader_cm as reader:
+                tmp_path, writer = _open_temp_output(output_path)
+                with writer:
+                    _run_stream(args.mode, reader, writer, args.max_output)
+            _check_not_symlink_for_replace(output_path)
+            os.replace(tmp_path, output_path)
+            tmp_path = None
+            return 0
+
+        with reader_cm as reader:
+            with _open_output_file(output_path, overwrite=True) as writer:
+                _run_stream(args.mode, reader, writer, args.max_output)
+        return 0
+
     except FileExistsError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        if created_path is not None:
+            created_path.unlink(missing_ok=True)
         return _error(
             f"output file '{output_path}' already exists (use -f/--force to overwrite)"
         )
-    except OSError as exc:
+    except LZFSEError as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        if created_path is not None:
+            created_path.unlink(missing_ok=True)
         return _error(str(exc))
-
-    return 0
+    except OSError as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        if created_path is not None:
+            created_path.unlink(missing_ok=True)
+        if output_path is not None and _is_symlink_error(exc):
+            return _error(f"refusing to write through symlink '{output_path}'")
+        return _error(str(exc))
