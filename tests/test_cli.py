@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import lzfse
 from lzfse import compress, decompress
 from lzfse._cli import main
 
@@ -180,6 +181,30 @@ def test_pyproject_script_entrypoint() -> None:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["name"] == "lzfse-py"
     assert pyproject["project"]["scripts"]["lzfse-py"] == "lzfse._cli:main"
+    assert lzfse.__version__ == pyproject["project"]["version"]
+    assert pyproject["project"]["license"] == "BSD-3-Clause"
+    assert (
+        pyproject["project"]["urls"]["Repository"]
+        == "https://github.com/KnugiHK/lzfse-py"
+    )
+
+
+def test_cli_version_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    expected = f"lzfse-py {lzfse.__version__}"
+    for flag in ("--version", "-V"):
+        with pytest.raises(SystemExit) as exc_info:
+            main([flag])
+        assert exc_info.value.code == 0
+        assert capsys.readouterr().out.strip() == expected
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "lzfse", "--version"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == expected
 
 
 def test_cli_refuses_symlinks_live_and_dangling(

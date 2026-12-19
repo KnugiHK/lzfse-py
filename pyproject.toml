@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,13 +7,14 @@ name = "lzfse-py"
 version = "0.1.0"
 description = "Pure-Python implementation of Apple's LZFSE compression and decompression algorithms"
 readme = "README.md"
-license = { text = "BSD-3-Clause" }
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "KnugiHK" }]
 requires-python = ">=3.11"
 keywords = ["lzfse", "lzvn", "fse", "compression", "decompression", "apple"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: BSD License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
@@ -25,6 +26,12 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/KnugiHK/lzfse-py"
+Repository = "https://github.com/KnugiHK/lzfse-py"
+Issues = "https://github.com/KnugiHK/lzfse-py/issues"
+Changelog = "https://github.com/KnugiHK/lzfse-py/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]

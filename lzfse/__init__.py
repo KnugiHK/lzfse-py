@@ -1,5 +1,7 @@
 """Pure-Python LZFSE compression and decompression."""
 
+__version__ = "0.1.0"
+
 from ._blocks import BlockInfo, iter_blocks
 from ._decode import decompress
 from ._encode import compress

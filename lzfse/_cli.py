@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import BinaryIO
 
+from . import __version__
 from ._decode import (
     _MAGIC_COMPRESSED_LZVN,
     _MAGIC_COMPRESSED_V1,
@@ -39,6 +40,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=PROG,
         description="Compress or decompress files using Apple's LZFSE algorithm.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     parser.add_argument(
         "mode",

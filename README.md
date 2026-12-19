@@ -12,6 +12,16 @@ Pure-Python implementation of Apple's LZFSE compression and decompression algori
 - **Flexible inputs** — accepts `bytes`, `bytearray`, and `memoryview`.
 - **Typed** — ships with inline type annotations and a `py.typed` marker.
 
+## Installation
+
+Requires Python 3.11 or newer.
+
+```bash
+pip install lzfse-py
+```
+
+The distribution package name is `lzfse-py`, and the importable module name is `lzfse`.
+
 ## Quick Start
 
 ```python
@@ -65,6 +75,9 @@ lzfse-py d - < file.lzfse > restored
 
 # Or invoke as a Python module without installing scripts
 python -m lzfse c file
+
+# Print the installed version
+lzfse-py --version
 ```
 
 ## Supported Blocks
@@ -129,7 +142,7 @@ pytest -v
 
 ## Benchmarks
 
-A standalone, standard-library-only benchmark script is provided in [`scripts/benchmark.py`](scripts/benchmark.py). It is kept separate from `pytest` so CI correctness checks do not flake due to hardware variance.
+A standalone, standard-library-only benchmark script is provided in [`scripts/benchmark.py`](https://github.com/KnugiHK/lzfse-py/blob/main/scripts/benchmark.py). It is kept separate from `pytest` so CI correctness checks do not flake due to hardware variance.
 
 ```bash
 # Run all reproducible synthetic workloads (repetitive text, random bytes, mixed records)
@@ -174,7 +187,8 @@ Because this is a pure-Python implementation, throughput on incompressible or hi
 │   ├── _stream.py
 │   └── py.typed
 ├── scripts/
-│   └── benchmark.py
+│   ├── benchmark.py
+│   └── setup_reference_lzfse.sh
 ├── tests/
 │   ├── fixtures/lzfse_block.bin
 │   ├── test_blocks.py
@@ -186,6 +200,7 @@ Because this is a pure-Python implementation, throughput on incompressible or hi
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md
 ├── LICENSE
+├── MANIFEST.in
 └── pyproject.toml
 ```
 
@@ -193,4 +208,4 @@ Because this is a pure-Python implementation, throughput on incompressible or hi
 
 - Algorithm & reference C implementation: https://github.com/lzfse/lzfse
 - Credits: Entirely written with Gemini
-- License: [BSD-3-Clause](LICENSE)
+- License: [BSD-3-Clause](https://github.com/KnugiHK/lzfse-py/blob/main/LICENSE)
