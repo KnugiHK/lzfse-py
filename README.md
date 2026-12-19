@@ -80,7 +80,7 @@ python -m lzfse c file
 - `lzfse.compress(data: bytes | bytearray | memoryview) -> bytes`
   Compresses `data` into an LZFSE stream and returns `bytes`. Raises `TypeError` for non-buffer inputs.
 - `lzfse.decompress(data: bytes | bytearray | memoryview, *, max_length: int | None = None) -> bytes`
-  Decompresses an LZFSE stream and returns `bytes`. If `max_length` is set (`>= 0`), stops once `max_length` bytes are available and returns the prefix without requiring the rest of the stream. Raises `TypeError`/`ValueError` for invalid `max_length` or non-buffer inputs, and `LZFSEError` on invalid or truncated data.
+  Decompresses an LZFSE stream and returns `bytes`. If `max_length` is set (`>= 0`), stops once `max_length` bytes are available and returns at most `max_length` bytes (`max_length=0` returns `b""` without parsing the stream). When `max_length=N` returns exactly `N` bytes, the remainder of the stream is not inspected or validated; callers requiring full-stream integrity or completion validation should call `decompress()` without `max_length` or use `LZFSEDecompressor` with `.finish()`. Raises `TypeError`/`ValueError` for invalid `max_length` or non-buffer inputs, and `LZFSEError` on invalid or truncated data encountered before the limit.
 - `lzfse.LZFSEError`
   `ValueError` subclass raised when a compressed stream is malformed, corrupt, or truncated.
 

@@ -418,8 +418,16 @@ def decompress(
     """Decompress LZFSE-encoded bytes and return the uncompressed payload.
 
     If ``max_length`` is given, stop once at least ``max_length`` bytes have
-    been produced and return exactly ``max_length`` bytes without requiring
-    the remainder of the stream.
+    been produced and return at most ``max_length`` bytes (``max_length=0``
+    returns ``b""`` immediately without parsing the stream).
+
+    When ``max_length=N`` returns exactly ``N`` bytes, the remainder of the
+    stream is neither inspected nor validated: callers cannot tell from the
+    return value alone whether the stream ended cleanly at ``N`` bytes, had
+    more output truncated at the limit, or contains trailing corruption or a
+    missing ``bvx$`` end-of-stream marker. Callers requiring full-stream
+    integrity or completion validation should call ``decompress()`` without
+    ``max_length`` or use ``LZFSEDecompressor`` with ``.finish()``.
     """
     if max_length is not None:
         if isinstance(max_length, bool) or not isinstance(max_length, int):
