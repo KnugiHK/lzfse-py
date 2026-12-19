@@ -80,6 +80,7 @@ def _parse_v1_header(
     int,
     int,
     int,
+    int,
     tuple[int, int, int, int],
     int,
     int,
@@ -96,6 +97,7 @@ def _parse_v1_header(
         raise LZFSEError("Truncated LZFSE v1 block header")
     fields = _V1_HEADER_STRUCT.unpack_from(src, pos)
     # 0: magic, 1: n_raw_bytes, 2: n_payload_bytes
+    n_raw_bytes = fields[1]
     n_literals = fields[3]
     n_matches = fields[4]
     n_literal_payload_bytes = fields[5]
@@ -111,6 +113,7 @@ def _parse_v1_header(
     d_freq = fields[56:120]
     literal_freq = fields[120:376]
     return (
+        n_raw_bytes,
         n_literals,
         n_matches,
         n_literal_payload_bytes,
@@ -137,6 +140,7 @@ def _parse_v2_header(
     int,
     int,
     int,
+    int,
     tuple[int, int, int, int],
     int,
     int,
@@ -151,7 +155,7 @@ def _parse_v2_header(
     prefix_size = _V2_PREFIX_STRUCT.size
     if pos + prefix_size > src_len:
         raise LZFSEError("Truncated LZFSE v2 block header")
-    _, _, v0, v1, v2 = _V2_PREFIX_STRUCT.unpack_from(src, pos)
+    _, n_raw_bytes, v0, v1, v2 = _V2_PREFIX_STRUCT.unpack_from(src, pos)
 
     n_literals = v0 & 0xFFFFF
     n_literal_payload_bytes = (v0 >> 20) & 0xFFFFF
@@ -213,6 +217,7 @@ def _parse_v2_header(
     literal_freq = freqs[104:360]
 
     return (
+        n_raw_bytes,
         n_literals,
         n_matches,
         n_literal_payload_bytes,
@@ -270,8 +275,10 @@ def _decode_lzfse_block(
     *,
     max_dst_len: int | None = None,
 ) -> int:
+    start_len = len(dst)
     if is_v2:
         (
+            n_raw_bytes,
             n_literals,
             n_matches,
             n_literal_payload_bytes,
@@ -290,6 +297,7 @@ def _decode_lzfse_block(
         ) = _parse_v2_header(src, pos, src_len)
     else:
         (
+            n_raw_bytes,
             n_literals,
             n_matches,
             n_literal_payload_bytes,
@@ -410,6 +418,13 @@ def _decode_lzfse_block(
                     return lmd_end
                 copy_match(dst, d_val, m_val)
 
+    decoded_len = len(dst) - start_len
+    if decoded_len != n_raw_bytes:
+        raise LZFSEError(
+            f"LZFSE block raw size mismatch: decoded {decoded_len} bytes, "
+            f"expected {n_raw_bytes}"
+        )
+
     return lmd_end
 
 
@@ -489,7 +504,11 @@ def decompress(
                     max_dst_len=max_length,
                 )
                 if len(dst) >= max_length:
-                    return bytes(dst[:max_length])
+                    return (
+                        bytes(dst)
+                        if len(dst) == max_length
+                        else bytes(dst[:max_length])
+                    )
             else:
                 if payload_end > src_len:
                     raise LZFSEError("Truncated LZVN block payload")

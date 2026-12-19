@@ -170,6 +170,7 @@ class LZFSEDecompressor:
                     if avail < header_size:
                         break
                     (
+                        _,
                         n_literals,
                         n_matches,
                         n_lit_payload,
@@ -217,6 +218,7 @@ class LZFSEDecompressor:
                     if avail < header_size:
                         break
                     (
+                        _,
                         n_literals,
                         n_matches,
                         n_lit_payload,

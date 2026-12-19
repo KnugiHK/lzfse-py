@@ -85,8 +85,8 @@ def ref_decode(data: bytes) -> bytes:
 def bvx2_to_bvx1_stream(v2_stream: bytes) -> bytes:
     """Convert a single-block bvx2 + bvx$ stream into a bvx1 + bvx$ stream."""
     assert v2_stream.startswith(b"bvx2")
-    n_raw_bytes = struct.unpack_from("<I", v2_stream, 4)[0]
     (
+        n_raw_bytes,
         n_literals,
         n_matches,
         n_literal_payload_bytes,
@@ -586,6 +586,7 @@ def test_malformed_fse_payloads_v1_and_v2() -> None:
         n_raw = struct.unpack_from("<I", v2_stream, 4)[0]
         hdr = _parse_v2_header(v2_stream, 0, len(v2_stream))
         (
+            _,
             orig_n_lit,
             orig_n_match,
             orig_n_lit_b,
@@ -666,9 +667,9 @@ def test_malformed_fse_payloads_v1_and_v2() -> None:
         return prefix + v2_stream[32:hdr_size] + lit_bytes + lmd_bytes + b"bvx$"
 
     hdr = _parse_v2_header(VEC_V2, 0, len(VEC_V2))
-    orig_lit_b = hdr[2]
-    orig_lmd_b = hdr[3]
-    hdr_sz = hdr[14]
+    orig_lit_b = hdr[3]
+    orig_lmd_b = hdr[4]
+    hdr_sz = hdr[15]
     orig_lit = VEC_V2[hdr_sz : hdr_sz + orig_lit_b]
     orig_lmd = VEC_V2[hdr_sz + orig_lit_b : hdr_sz + orig_lit_b + orig_lmd_b]
 
@@ -736,6 +737,29 @@ def test_malformed_fse_payloads_v1_and_v2() -> None:
         *([0] * 256),
     ) + b"bvx$"
     assert decompress(empty_v1) == b""
+
+
+def test_n_raw_bytes_validation_v1_and_v2() -> None:
+    v1_stream = bvx2_to_bvx1_stream(VEC_V2)
+    orig_raw_len = len(VEC_V2_RAW)
+
+    for stream in (VEC_V2, v1_stream):
+        for delta in (-1, 1):
+            mutated = bytearray(stream)
+            struct.pack_into("<I", mutated, 4, orig_raw_len + delta)
+            with pytest.raises(LZFSEError, match="raw size mismatch"):
+                decompress(mutated)
+
+            dec = lzfse.LZFSEDecompressor()
+            with pytest.raises(LZFSEError, match="raw size mismatch"):
+                dec.decompress(mutated)
+
+            # Bounded early return skips n_raw_bytes validation
+            assert decompress(mutated, max_length=16) == VEC_V2_RAW[:16]
+
+            # Bounded limit beyond block completion still validates n_raw_bytes
+            with pytest.raises(LZFSEError, match="raw size mismatch"):
+                decompress(mutated, max_length=orig_raw_len + 10)
 
 
 def test_fse_normalize_freq_edge_cases() -> None:
