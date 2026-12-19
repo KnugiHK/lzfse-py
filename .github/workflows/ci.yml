@@ -8,9 +8,6 @@ on:
 permissions:
   contents: read
 
-env:
-  LZFSE_REF_DIR: ${{ runner.temp }}/lzfse-ref
-
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -31,10 +28,16 @@ jobs:
         run: python -m pip install --upgrade pip pytest
 
       - name: Build reference LZFSE for interoperability tests
+        env:
+          LZFSE_REF_DIR: ${{ runner.temp }}/lzfse-ref
         run: ./scripts/setup_reference_lzfse.sh
 
       - name: Run smoke tests
+        env:
+          LZFSE_REF_DIR: ${{ runner.temp }}/lzfse-ref
         run: pytest -v -m smoke
 
       - name: Run full test suite
+        env:
+          LZFSE_REF_DIR: ${{ runner.temp }}/lzfse-ref
         run: pytest -v
