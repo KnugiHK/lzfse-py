@@ -340,72 +340,75 @@ def _decode_lzfse_block(
     )
 
     # Decode literals (4 interleaved FSE streams reading backwards from lit_end)
-    lit_stream = FSEInStream(src, lit_end, 0, literal_bits)
-    state0, state1, state2, state3 = literal_state
     literals = bytearray((n_literals + 3) & ~3)
+    if n_literals:
+        lit_stream = FSEInStream(src, lit_end, lit_start, literal_bits)
+        state0, state1, state2, state3 = literal_state
 
-    for i in range(0, n_literals, 4):
-        lit_stream.flush()
+        for i in range(0, n_literals, 4):
+            lit_stream.flush()
 
-        k = lit_k[state0]
-        literals[i] = lit_sym[state0]
-        state0 = lit_delta[state0] + lit_stream.pull(k)
+            k = lit_k[state0]
+            literals[i] = lit_sym[state0]
+            state0 = lit_delta[state0] + lit_stream.pull(k)
 
-        k = lit_k[state1]
-        literals[i + 1] = lit_sym[state1]
-        state1 = lit_delta[state1] + lit_stream.pull(k)
+            k = lit_k[state1]
+            literals[i + 1] = lit_sym[state1]
+            state1 = lit_delta[state1] + lit_stream.pull(k)
 
-        k = lit_k[state2]
-        literals[i + 2] = lit_sym[state2]
-        state2 = lit_delta[state2] + lit_stream.pull(k)
+            k = lit_k[state2]
+            literals[i + 2] = lit_sym[state2]
+            state2 = lit_delta[state2] + lit_stream.pull(k)
 
-        k = lit_k[state3]
-        literals[i + 3] = lit_sym[state3]
-        state3 = lit_delta[state3] + lit_stream.pull(k)
+            k = lit_k[state3]
+            literals[i + 3] = lit_sym[state3]
+            state3 = lit_delta[state3] + lit_stream.pull(k)
 
     # Decode L, M, D triplets and emit output
-    lmd_stream = FSEInStream(src, lmd_end, lmd_start, lmd_bits)
-    lmd_stream.buf_start = 0
+    if n_matches:
+        lmd_stream = FSEInStream(
+            src, lmd_end, lmd_start, lmd_bits, leading_pad_bytes=8
+        )
 
-    lit_pos = 0
-    lit_limit = len(literals)
-    d_val = -1
+        lit_pos = 0
+        lit_limit = len(literals)
+        d_val = -1
 
-    for _ in range(n_matches):
-        lmd_stream.flush()
+        for _ in range(n_matches):
+            lmd_stream.flush()
 
-        bits = lmd_stream.pull(l_tbits[l_state])
-        l_val = l_vbase[l_state] + (bits & l_vmask[l_state])
-        l_state = l_delta[l_state] + (bits >> l_vbits[l_state])
+            bits = lmd_stream.pull(l_tbits[l_state])
+            l_val = l_vbase[l_state] + (bits & l_vmask[l_state])
+            l_state = l_delta[l_state] + (bits >> l_vbits[l_state])
 
-        if lit_pos + l_val > lit_limit:
-            raise LZFSEError("Literal length exceeds decoded literals buffer")
+            if lit_pos + l_val > lit_limit:
+                raise LZFSEError("Literal length exceeds decoded literals buffer")
 
-        bits = lmd_stream.pull(m_tbits[m_state])
-        m_val = m_vbase[m_state] + (bits & m_vmask[m_state])
-        m_state = m_delta[m_state] + (bits >> m_vbits[m_state])
+            bits = lmd_stream.pull(m_tbits[m_state])
+            m_val = m_vbase[m_state] + (bits & m_vmask[m_state])
+            m_state = m_delta[m_state] + (bits >> m_vbits[m_state])
 
-        bits = lmd_stream.pull(d_tbits[d_state])
-        new_d = d_vbase[d_state] + (bits & d_vmask[d_state])
-        d_state = d_delta[d_state] + (bits >> d_vbits[d_state])
-        if new_d:
-            d_val = new_d
+            bits = lmd_stream.pull(d_tbits[d_state])
+            new_d = d_vbase[d_state] + (bits & d_vmask[d_state])
+            d_state = d_delta[d_state] + (bits >> d_vbits[d_state])
+            if new_d:
+                d_val = new_d
 
-        if d_val <= 0 or d_val > len(dst) + l_val:
-            raise LZFSEError("Invalid match distance in LZFSE block")
+            if d_val <= 0 or d_val > len(dst) + l_val:
+                raise LZFSEError("Invalid match distance in LZFSE block")
 
-        if l_val:
-            if max_dst_len is not None and len(dst) + l_val >= max_dst_len:
-                dst.extend(literals[lit_pos : lit_pos + (max_dst_len - len(dst))])
-                return lmd_end
-            dst.extend(literals[lit_pos : lit_pos + l_val])
-            lit_pos += l_val
+            if l_val:
+                if max_dst_len is not None and len(dst) + l_val >= max_dst_len:
+                    dst.extend(literals[lit_pos : lit_pos + (max_dst_len - len(dst))])
+                    return lmd_end
+                dst.extend(literals[lit_pos : lit_pos + l_val])
+                lit_pos += l_val
 
-        if m_val:
-            if max_dst_len is not None and len(dst) + m_val >= max_dst_len:
-                copy_match(dst, d_val, max_dst_len - len(dst))
-                return lmd_end
-            copy_match(dst, d_val, m_val)
+            if m_val:
+                if max_dst_len is not None and len(dst) + m_val >= max_dst_len:
+                    copy_match(dst, d_val, max_dst_len - len(dst))
+                    return lmd_end
+                copy_match(dst, d_val, m_val)
 
     return lmd_end
 

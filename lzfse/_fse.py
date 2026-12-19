@@ -102,7 +102,14 @@ def init_value_decoder_table(
 class FSEInStream:
     """64-bit backward FSE input bit-stream matching fse_in_stream64."""
 
-    __slots__ = ("buf", "pos", "buf_start", "accum", "accum_nbits")
+    __slots__ = (
+        "buf",
+        "pos",
+        "buf_start",
+        "accum",
+        "accum_nbits",
+        "remaining_bits",
+    )
 
     def __init__(
         self,
@@ -110,22 +117,44 @@ class FSEInStream:
         buf_end: int,
         buf_start: int,
         nbits: int,
+        *,
+        leading_pad_bytes: int = 0,
+        bit_count: int | None = None,
     ) -> None:
+        buf_len = len(buf)
+        if (
+            buf_start < 0
+            or buf_end < buf_start
+            or buf_end > buf_len
+            or leading_pad_bytes < 0
+            or buf_end - buf_start < leading_pad_bytes
+        ):
+            raise LZFSEError("FSE input stream out of range")
+        if nbits < -7 or nbits > 0:
+            raise LZFSEError("Invalid FSE stream header bits")
+
+        avail = buf_end - buf_start
+        max_real_bits = 8 * (avail - leading_pad_bytes) + nbits
+        if max_real_bits < 0:
+            raise LZFSEError("Invalid FSE stream bit count")
+        if bit_count is None:
+            real_bits = max_real_bits
+        else:
+            if bit_count < 0 or bit_count > max_real_bits:
+                raise LZFSEError("Invalid FSE stream bit count")
+            real_bits = bit_count
+
+        window = 8 if nbits else 7
+        take = avail if avail < window else window
+        pos = buf_end - take
+        raw = int.from_bytes(buf[pos:buf_end], "little") if take else 0
+
         self.buf = buf
         self.buf_start = buf_start
-        if nbits:
-            if buf_end < buf_start + 8:
-                raise LZFSEError("FSE input stream out of range")
-            pos = buf_end - 8
-            self.accum = int.from_bytes(buf[pos:buf_end], "little")
-            self.accum_nbits = nbits + 64
-        else:
-            if buf_end < buf_start + 7:
-                raise LZFSEError("FSE input stream out of range")
-            pos = buf_end - 7
-            self.accum = int.from_bytes(buf[pos:buf_end], "little")
-            self.accum_nbits = 56
         self.pos = pos
+        self.accum = raw << (8 * (window - take))
+        self.accum_nbits = (nbits + 64) if nbits else 56
+        self.remaining_bits = real_bits
 
         if (
             self.accum_nbits < 56
@@ -137,22 +166,40 @@ class FSEInStream:
     def flush(self, buf_start: int | None = None) -> None:
         """Refill accumulator from buffer backwards to maintain 56..63 bits."""
         limit = self.buf_start if buf_start is None else buf_start
+        if limit < self.buf_start:
+            raise LZFSEError("FSE input stream underflow")
         nbits = (63 - self.accum_nbits) & -8
         nbytes = nbits >> 3
         if nbytes:
-            new_pos = self.pos - nbytes
-            if new_pos < limit:
+            if self.pos < limit:
                 raise LZFSEError("FSE input stream underflow")
-            incoming = int.from_bytes(self.buf[new_pos : self.pos], "little")
-            self.pos = new_pos
-            self.accum = (self.accum << nbits) | incoming
+            avail = self.pos - limit
+            if avail >= nbytes:
+                new_pos = self.pos - nbytes
+                incoming = int.from_bytes(self.buf[new_pos : self.pos], "little")
+                self.pos = new_pos
+                self.accum = (self.accum << nbits) | incoming
+            elif buf_start is not None:
+                raise LZFSEError("FSE input stream underflow")
+            else:
+                if avail:
+                    incoming = int.from_bytes(self.buf[limit : self.pos], "little")
+                    self.pos = limit
+                    self.accum = (self.accum << nbits) | (
+                        incoming << (8 * (nbytes - avail))
+                    )
+                else:
+                    self.accum <<= nbits
             self.accum_nbits += nbits
 
     def pull(self, n: int) -> int:
         """Consume and return the top n bits from the accumulator."""
-        if n < 0 or n > self.accum_nbits:
+        if n == 0:
+            return 0
+        if n < 0 or n > self.accum_nbits or n > self.remaining_bits:
             raise LZFSEError("FSE bit underflow")
         self.accum_nbits -= n
+        self.remaining_bits -= n
         result = self.accum >> self.accum_nbits
         self.accum &= (1 << self.accum_nbits) - 1
         return result

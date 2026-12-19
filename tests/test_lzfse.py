@@ -462,15 +462,280 @@ def test_fse_encode_decode_roundtrip() -> None:
         out.flush()
     payload, final_bits = out.finish()
 
-    padded = b"\x00" * 8 + payload
-    stream = FSEInStream(padded, len(padded), 8, final_bits)
-    stream.buf_start = 0
+    # Decode directly with strict lower bound (no buf_start override)
+    stream = FSEInStream(payload, len(payload), 0, final_bits)
+    state_direct = state
     decoded = []
     for _ in range(len(symbols)):
         stream.flush()
-        decoded.append(dec_sym[state])
-        state = dec_delta[state] + stream.pull(dec_k[state])
+        decoded.append(dec_sym[state_direct])
+        state_direct = dec_delta[state_direct] + stream.pull(dec_k[state_direct])
     assert decoded == symbols
+    assert stream.remaining_bits == 0
+
+    # Decode with leading pad bytes (matching LMD stream framing)
+    padded = b"\x00" * 8 + payload
+    padded_stream = FSEInStream(
+        padded, len(padded), 0, final_bits, leading_pad_bytes=8
+    )
+    state_padded = state
+    decoded_padded = []
+    for _ in range(len(symbols)):
+        padded_stream.flush()
+        decoded_padded.append(dec_sym[state_padded])
+        state_padded = dec_delta[state_padded] + padded_stream.pull(
+            dec_k[state_padded]
+        )
+    assert decoded_padded == symbols
+    assert padded_stream.remaining_bits == 0
+
+
+def test_fse_in_stream_bounds_and_bit_tracking() -> None:
+    # Short payloads wrapped with 0xFF guards must never read before buf_start
+    for payload, nbits in (
+        (b"", 0),
+        (bytes([0b0000_0010]), -6),
+        (bytes([0xAB, 0xCD, 0x05]), -4),
+        (bytes([0x12, 0x34, 0x56, 0x78, 0x9A]), 0),
+    ):
+        guard = b"\xff" * 16
+        buf = guard + payload + guard
+        start = len(guard)
+        end = start + len(payload)
+        stream = FSEInStream(buf, end, start, nbits)
+        expected_bits = 8 * len(payload) + nbits
+        assert stream.remaining_bits == expected_bits
+        raw_val = int.from_bytes(payload, "little")
+        assert stream.pull(expected_bits) == raw_val
+        assert stream.remaining_bits == 0
+        # Calling flush() after exhausting real bits pads virtually with zeros
+        stream.flush()
+        assert stream.pull(0) == 0
+        # Pulling beyond real bits raises LZFSEError
+        with pytest.raises(LZFSEError):
+            stream.pull(1)
+
+    # Explicit buf_start in flush() rejects underflow rather than virtual-padding
+    short = b"\xff" * 8 + b"\x01\x02"
+    stream = FSEInStream(short, len(short), 8, 0)
+    assert stream.pull(16) == 0x0201
+    with pytest.raises(LZFSEError):
+        stream.flush(buf_start=8)
+
+    # Negative pull raises LZFSEError
+    with pytest.raises(LZFSEError):
+        stream.pull(-1)
+
+    # Lowering buf_start below stream.buf_start in flush() raises LZFSEError
+    with pytest.raises(LZFSEError):
+        stream.flush(buf_start=0)
+
+    # Invalid init bounds / header bits / leading_pad_bytes / bit_count
+    with pytest.raises(LZFSEError):
+        FSEInStream(b"\x00" * 8, 8, -1, 0)
+    with pytest.raises(LZFSEError):
+        FSEInStream(b"\x00" * 8, 3, 4, 0)
+    with pytest.raises(LZFSEError):
+        FSEInStream(b"\x00" * 8, 9, 0, 0)
+    with pytest.raises(LZFSEError):
+        FSEInStream(b"\x00" * 7, 7, 0, 0, leading_pad_bytes=8)
+    with pytest.raises(LZFSEError):
+        FSEInStream(b"\x00" * 8, 8, 0, -8)
+    with pytest.raises(LZFSEError):
+        FSEInStream(b"\x00" * 8, 8, 0, 1)
+    with pytest.raises(LZFSEError):
+        FSEInStream(b"", 0, 0, -1)
+    with pytest.raises(LZFSEError):
+        FSEInStream(bytes([0xFF]), 1, 0, -6)  # non-zero upper padding bits
+    with pytest.raises(LZFSEError):
+        FSEInStream(b"\x00" * 8, 8, 0, 0, bit_count=65)
+    with pytest.raises(LZFSEError):
+        FSEInStream(b"\x00" * 8, 8, 0, 0, bit_count=-1)
+
+
+def test_short_literal_payload_streams_roundtrip() -> None:
+    cases = [
+        b"A" * 4096,  # n_literal_payload_bytes=1, literal_bits=-6
+        b"A" * 100000,  # n_literal_payload_bytes=1, literal_bits=-6
+        b"\x00" * 4096,  # n_literal_payload_bytes=0, literal_bits=0, n_literals=4
+        b"ABCDEFGH" * 2000,  # n_literals=8, n_literal_payload_bytes=3
+    ]
+    for raw in cases:
+        v2_stream = compress(raw)
+        assert v2_stream.startswith(b"bvx2")
+        assert decompress(v2_stream) == raw
+        v1_stream = bvx2_to_bvx1_stream(v2_stream)
+        assert v1_stream.startswith(b"bvx1")
+        assert decompress(v1_stream) == raw
+        if HAS_REF_BIN:
+            assert ref_decode(v2_stream) == raw
+            assert ref_decode(v1_stream) == raw
+
+
+def test_malformed_fse_payloads_v1_and_v2() -> None:
+    def _build_v1_from_v2(
+        v2_stream: bytes,
+        *,
+        lit_payload: bytes | None = None,
+        lmd_payload: bytes | None = None,
+        literal_bits: int | None = None,
+        lmd_bits: int | None = None,
+        n_literals: int | None = None,
+        n_matches: int | None = None,
+    ) -> bytes:
+        n_raw = struct.unpack_from("<I", v2_stream, 4)[0]
+        hdr = _parse_v2_header(v2_stream, 0, len(v2_stream))
+        (
+            orig_n_lit,
+            orig_n_match,
+            orig_n_lit_b,
+            orig_n_lmd_b,
+            orig_lit_bits,
+            lit_state,
+            orig_lmd_bits,
+            l_state,
+            m_state,
+            d_state,
+            l_freq,
+            m_freq,
+            d_freq,
+            lit_freq,
+            header_size,
+        ) = hdr
+        lit_start = header_size
+        lit_end = lit_start + orig_n_lit_b
+        lmd_end = lit_end + orig_n_lmd_b
+        lit_bytes = v2_stream[lit_start:lit_end] if lit_payload is None else lit_payload
+        lmd_bytes = v2_stream[lit_end:lmd_end] if lmd_payload is None else lmd_payload
+        v1_hdr = _V1_HEADER_STRUCT.pack(
+            0x31787662,
+            n_raw,
+            len(lit_bytes) + len(lmd_bytes),
+            orig_n_lit if n_literals is None else n_literals,
+            orig_n_match if n_matches is None else n_matches,
+            len(lit_bytes),
+            len(lmd_bytes),
+            orig_lit_bits if literal_bits is None else literal_bits,
+            *lit_state,
+            orig_lmd_bits if lmd_bits is None else lmd_bits,
+            l_state,
+            m_state,
+            d_state,
+            *l_freq,
+            *m_freq,
+            *d_freq,
+            *lit_freq,
+        )
+        return v1_hdr + lit_bytes + lmd_bytes + b"bvx$"
+
+    def _build_v2_mutated(
+        v2_stream: bytes,
+        *,
+        lit_payload: bytes | None = None,
+        lmd_payload: bytes | None = None,
+        literal_bits: int | None = None,
+        lmd_bits: int | None = None,
+    ) -> bytes:
+        _, n_raw, v0, v1, v2 = struct.unpack_from("<IIQQQ", v2_stream, 0)
+        n_lit = v0 & 0xFFFFF
+        orig_n_lit_b = (v0 >> 20) & 0xFFFFF
+        n_match = (v0 >> 40) & 0xFFFFF
+        orig_lit_bits = ((v0 >> 60) & 7) - 7
+        orig_n_lmd_b = (v1 >> 40) & 0xFFFFF
+        orig_lmd_bits = ((v1 >> 60) & 7) - 7
+        hdr_size = v2 & 0xFFFFFFFF
+        lit_bytes = (
+            v2_stream[hdr_size : hdr_size + orig_n_lit_b]
+            if lit_payload is None
+            else lit_payload
+        )
+        lmd_bytes = (
+            v2_stream[hdr_size + orig_n_lit_b : hdr_size + orig_n_lit_b + orig_n_lmd_b]
+            if lmd_payload is None
+            else lmd_payload
+        )
+        lb = orig_lit_bits if literal_bits is None else literal_bits
+        mb = orig_lmd_bits if lmd_bits is None else lmd_bits
+        new_v0 = n_lit | (len(lit_bytes) << 20) | (n_match << 40) | ((7 + lb) << 60)
+        new_v1 = (
+            (v1 & ((1 << 40) - 1))
+            | (len(lmd_bytes) << 40)
+            | ((7 + mb) << 60)
+        )
+        prefix = struct.pack("<IIQQQ", 0x32787662, n_raw, new_v0, new_v1, v2)
+        return prefix + v2_stream[32:hdr_size] + lit_bytes + lmd_bytes + b"bvx$"
+
+    hdr = _parse_v2_header(VEC_V2, 0, len(VEC_V2))
+    orig_lit_b = hdr[2]
+    orig_lmd_b = hdr[3]
+    hdr_sz = hdr[14]
+    orig_lit = VEC_V2[hdr_sz : hdr_sz + orig_lit_b]
+    orig_lmd = VEC_V2[hdr_sz + orig_lit_b : hdr_sz + orig_lit_b + orig_lmd_b]
+
+    # 1. Truncated literal payload (exhausts real bits)
+    with pytest.raises(LZFSEError):
+        decompress(_build_v2_mutated(VEC_V2, lit_payload=orig_lit[1:]))
+    with pytest.raises(LZFSEError):
+        decompress(_build_v1_from_v2(VEC_V2, lit_payload=orig_lit[1:]))
+    with pytest.raises(LZFSEError):
+        decompress(_build_v2_mutated(VEC_V2, lit_payload=b""))
+    with pytest.raises(LZFSEError):
+        decompress(_build_v1_from_v2(VEC_V2, lit_payload=b""))
+
+    # 2. LMD payload shorter than 8 leading zero pad bytes when n_matches > 0
+    with pytest.raises(LZFSEError):
+        decompress(_build_v2_mutated(VEC_V2, lmd_payload=orig_lmd[-7:]))
+    with pytest.raises(LZFSEError):
+        decompress(_build_v1_from_v2(VEC_V2, lmd_payload=orig_lmd[-7:]))
+
+    # 3. LMD payload >= 8 bytes but too few real bits for n_matches
+    with pytest.raises(LZFSEError):
+        decompress(_build_v2_mutated(VEC_V2, lmd_payload=b"\x00" * 8 + orig_lmd[-2:]))
+    with pytest.raises(LZFSEError):
+        decompress(_build_v1_from_v2(VEC_V2, lmd_payload=b"\x00" * 8 + orig_lmd[-2:]))
+
+    # 4. Corrupt literal_bits / lmd_bits out of [-7, 0] in v1
+    with pytest.raises(LZFSEError):
+        decompress(_build_v1_from_v2(VEC_V2, literal_bits=-8))
+    with pytest.raises(LZFSEError):
+        decompress(_build_v1_from_v2(VEC_V2, literal_bits=1))
+    with pytest.raises(LZFSEError):
+        decompress(_build_v1_from_v2(VEC_V2, lmd_bits=-8))
+    with pytest.raises(LZFSEError):
+        decompress(_build_v1_from_v2(VEC_V2, lmd_bits=1))
+
+    # 5. Non-zero unused top bits in last literal / LMD byte
+    bad_lit_top = orig_lit[:-1] + bytes([orig_lit[-1] | 0x80])
+    with pytest.raises(LZFSEError):
+        decompress(_build_v2_mutated(VEC_V2, lit_payload=bad_lit_top))
+    with pytest.raises(LZFSEError):
+        decompress(_build_v1_from_v2(VEC_V2, lit_payload=bad_lit_top))
+
+    bad_lmd_top = orig_lmd[:-1] + bytes([orig_lmd[-1] | 0x80])
+    with pytest.raises(LZFSEError):
+        decompress(_build_v2_mutated(VEC_V2, lmd_payload=bad_lmd_top))
+    with pytest.raises(LZFSEError):
+        decompress(_build_v1_from_v2(VEC_V2, lmd_payload=bad_lmd_top))
+
+    # 6. Empty n_literals=0 / n_matches=0 block does not fail spurious init checks
+    empty_v1 = _V1_HEADER_STRUCT.pack(
+        0x31787662,
+        0,  # n_raw_bytes
+        0,  # n_payload_bytes
+        0,  # n_literals
+        0,  # n_matches
+        0,  # n_literal_payload_bytes
+        0,  # n_lmd_payload_bytes
+        0,  # literal_bits
+        0, 0, 0, 0,  # literal_state
+        0,  # lmd_bits
+        0, 0, 0,  # l/m/d state
+        *([0] * 20),
+        *([0] * 20),
+        *([0] * 64),
+        *([0] * 256),
+    ) + b"bvx$"
+    assert decompress(empty_v1) == b""
 
 
 def test_fse_normalize_freq_edge_cases() -> None:
