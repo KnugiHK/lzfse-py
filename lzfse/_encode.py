@@ -45,6 +45,8 @@ _MAX_M_VALUE = 2359
 _MAX_D_VALUE = 262139
 _MAX_MATCH_LENGTH = 100 * _MAX_M_VALUE
 _MAX_UNCOMPRESSED_BLOCK = 0x7FFFFFFF
+_RAW_ABORT_THRESHOLD = 2048
+_RAW_PROBE_STEP = 32
 
 _U32_STRUCT = struct.Struct("<I")
 
@@ -284,9 +286,10 @@ def _encode_lzfse(src: bytes) -> bytes:
     d_values: list[int] = []
     block_raw_start = 0
     src_literal = 0
+    block_has_match = False
 
     def flush_block() -> None:
-        nonlocal block_raw_start
+        nonlocal block_raw_start, block_has_match
         if literals or l_values:
             out.extend(
                 _encode_lzfse_block(
@@ -298,9 +301,10 @@ def _encode_lzfse(src: bytes) -> bytes:
             m_values.clear()
             d_values.clear()
             block_raw_start = src_literal
+            block_has_match = False
 
     def push_match(m_pos: int, m_ref: int, m_len: int) -> None:
-        nonlocal src_literal
+        nonlocal src_literal, block_has_match
         lit_len = m_pos - src_literal
         dist = m_pos - m_ref
 
@@ -332,6 +336,8 @@ def _encode_lzfse(src: bytes) -> bytes:
             l_values.append(lp)
             m_values.append(mp)
             d_values.append(dp)
+        if m_len > 0:
+            block_has_match = True
         src_literal = m_pos + m_len
 
     def push_literals(count: int) -> None:
@@ -341,14 +347,16 @@ def _encode_lzfse(src: bytes) -> bytes:
             count -= chunk
 
     table: dict[int, list[int]] = {}
+    table_get = table.get
     unpack_u32 = _U32_STRUCT.unpack_from
     pending: tuple[int, int, int] | None = None
     pos = 0
     encode_end = src_len - 4
+    miss_streak = 0
 
     while pos <= encode_end:
         key = unpack_u32(src, pos)[0]
-        refs = table.get(key)
+        refs = table_get(key)
 
         best_len = 0
         best_ref = 0
@@ -388,6 +396,45 @@ def _encode_lzfse(src: bytes) -> bytes:
                 del refs[4:]
 
         if best_len == 0:
+            miss_streak += 1
+            if pending is None and miss_streak >= _RAW_ABORT_THRESHOLD:
+                if block_has_match:
+                    flush_block()
+                else:
+                    literals.clear()
+                    l_values.clear()
+                    m_values.clear()
+                    d_values.clear()
+                    src_literal = block_raw_start
+
+                probe = pos + 1
+                found_pos = -1
+                while probe <= encode_end:
+                    pkey = unpack_u32(src, probe)[0]
+                    prefs = table_get(pkey)
+                    if prefs is not None:
+                        if any(probe - r <= _MAX_D_VALUE for r in prefs):
+                            found_pos = probe
+                            break
+                        prefs.insert(0, probe)
+                        if len(prefs) > 4:
+                            del prefs[4:]
+                    else:
+                        if len(table) >= 65536:
+                            table.clear()
+                        table[pkey] = [probe]
+                    probe += _RAW_PROBE_STEP
+
+                if found_pos < 0:
+                    _emit_uncompressed_blocks(out, src[block_raw_start:src_len])
+                    block_raw_start = src_literal = pos = src_len
+                    break
+                _emit_uncompressed_blocks(out, src[block_raw_start:found_pos])
+                block_raw_start = src_literal = found_pos
+                pos = found_pos
+                miss_streak = 0
+                continue
+
             if pos - src_literal > 8 * _MAX_L_VALUE:
                 if pending is not None:
                     push_match(*pending)
@@ -398,6 +445,7 @@ def _encode_lzfse(src: bytes) -> bytes:
             pos += 1
             continue
 
+        miss_streak = 0
         m_pos = pos
         m_ref = best_ref
         while m_pos > src_literal and m_ref > 0 and src[m_ref - 1] == src[m_pos - 1]:

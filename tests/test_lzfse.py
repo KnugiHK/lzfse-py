@@ -762,6 +762,47 @@ def test_n_raw_bytes_validation_v1_and_v2() -> None:
                 decompress(mutated, max_length=orig_raw_len + 10)
 
 
+def test_incompressible_early_abort_and_mixed_boundaries() -> None:
+    rng = random.Random(2026)
+
+    # Pure random data collapses to a single bvx- block + bvx$
+    for size in (32768, 131072):
+        raw = rng.randbytes(size)
+        comp = compress(raw)
+        assert decompress(comp) == raw
+        assert extract_block_magics(comp) == [b"bvx-", b"bvx$"]
+
+    # Random prefix followed by compressible tail
+    raw_prefix = rng.randbytes(12000) + b"TAIL_REPEAT_" * 500
+    comp_prefix = compress(raw_prefix)
+    assert decompress(comp_prefix) == raw_prefix
+    magics_prefix = set(extract_block_magics(comp_prefix))
+    assert {b"bvx-", b"bvx2", b"bvx$"}.issubset(magics_prefix)
+
+    # Compressible header + random middle + compressible tail
+    raw_mixed = (
+        b"HEAD_REPEAT_" * 500
+        + rng.randbytes(20000)
+        + b"TAIL_REPEAT_" * 500
+    )
+    comp_mixed = compress(raw_mixed)
+    assert decompress(comp_mixed) == raw_mixed
+    assert len(comp_mixed) < len(raw_mixed)
+    magics_mixed = set(extract_block_magics(comp_mixed))
+    assert {b"bvx2", b"bvx-", b"bvx$"}.issubset(magics_mixed)
+
+    # Streaming roundtrip on mixed compressible/incompressible data
+    with lzfse.LZFSECompressor(chunk_size=16384) as comp_stream:
+        streamed = comp_stream.compress(raw_mixed) + comp_stream.finish()
+    with lzfse.LZFSEDecompressor() as dec_stream:
+        decoded = (
+            dec_stream.decompress(streamed[:500])
+            + dec_stream.decompress(streamed[500:])
+            + dec_stream.finish()
+        )
+    assert decoded == raw_mixed
+
+
 def test_fse_normalize_freq_edge_cases() -> None:
     # All-zero occurrences
     freq_zero = normalize_freq(64, 20, [0] * 20)
