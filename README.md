@@ -141,12 +141,12 @@ Sample pure-Python throughput expectations (measured on Python 3.13.5, Linux x86
 
 | Workload | Ratio | Compress (MB/s) | Decompress (MB/s) | Blocks |
 | --- | ---: | ---: | ---: | --- |
-| `repetitive_text_2k` | 0.044 | ~59 | ~237 | `1 (bvxn)` |
-| `repetitive_text_256k` | 0.001 | ~271 | ~617 | `1 (bvx2)` |
-| `random_bytes_2k` | 1.006 | ~4.3 | ~1,600 | `1 (bvx-)` |
-| `random_bytes_256k` | 1.000 | ~1.6 | ~9,800 | `7 (bvx-)` |
+| `repetitive_text_2k` | 0.044 | ~58 | ~236 | `1 (bvxn)` |
+| `repetitive_text_256k` | 0.001 | ~270 | ~772 | `1 (bvx2)` |
+| `random_bytes_2k` | 1.006 | ~4.3 | ~1,628 | `1 (bvx-)` |
+| `random_bytes_256k` | 1.000 | ~111 | ~15,772 | `1 (bvx-)` |
 | `mixed_records_2k` | 0.579 | ~1.8 | ~24 | `1 (bvxn)` |
-| `mixed_records_256k` | 0.485 | ~1.6 | ~5.2 | `3 (bvx2)` |
+| `mixed_records_256k` | 0.485 | ~1.5 | ~6.5 | `3 (bvx2)` |
 
 Because this is a pure-Python implementation, throughput on incompressible or high-entropy multi-block data is much lower than the reference C library; raw `bvx-` decompression is dominated by slice copying.
 
