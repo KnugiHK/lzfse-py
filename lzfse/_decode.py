@@ -347,76 +347,190 @@ def _decode_lzfse_block(
         _D_STATES, d_freq, _D_EXTRA_BITS, _D_BASE_VALUE
     )
 
+    from_bytes = int.from_bytes
+
     # Decode literals (4 interleaved FSE streams reading backwards from lit_end)
     literals = bytearray((n_literals + 3) & ~3)
     if n_literals:
         lit_stream = FSEInStream(src, lit_end, lit_start, literal_bits)
+        f_pos = lit_stream.pos
+        f_start = lit_stream.buf_start
+        accum = lit_stream.accum
+        accum_nbits = lit_stream.accum_nbits
+        rem_bits = lit_stream.remaining_bits
         state0, state1, state2, state3 = literal_state
 
         for i in range(0, n_literals, 4):
-            lit_stream.flush()
+            if accum_nbits < 56:
+                nbits = (63 - accum_nbits) & -8
+                nbytes = nbits >> 3
+                avail = f_pos - f_start
+                if avail >= nbytes:
+                    new_pos = f_pos - nbytes
+                    accum = (accum << nbits) | from_bytes(
+                        src[new_pos:f_pos], "little"
+                    )
+                    f_pos = new_pos
+                elif avail:
+                    accum = (accum << nbits) | (
+                        from_bytes(src[f_start:f_pos], "little")
+                        << (8 * (nbytes - avail))
+                    )
+                    f_pos = f_start
+                else:
+                    accum <<= nbits
+                accum_nbits += nbits
 
             k = lit_k[state0]
             literals[i] = lit_sym[state0]
-            state0 = lit_delta[state0] + lit_stream.pull(k)
+            if k:
+                if k > accum_nbits or k > rem_bits:
+                    raise LZFSEError("FSE bit underflow")
+                accum_nbits -= k
+                rem_bits -= k
+                bits = accum >> accum_nbits
+                accum ^= bits << accum_nbits
+                state0 = lit_delta[state0] + bits
+            else:
+                state0 = lit_delta[state0]
 
             k = lit_k[state1]
             literals[i + 1] = lit_sym[state1]
-            state1 = lit_delta[state1] + lit_stream.pull(k)
+            if k:
+                if k > accum_nbits or k > rem_bits:
+                    raise LZFSEError("FSE bit underflow")
+                accum_nbits -= k
+                rem_bits -= k
+                bits = accum >> accum_nbits
+                accum ^= bits << accum_nbits
+                state1 = lit_delta[state1] + bits
+            else:
+                state1 = lit_delta[state1]
 
             k = lit_k[state2]
             literals[i + 2] = lit_sym[state2]
-            state2 = lit_delta[state2] + lit_stream.pull(k)
+            if k:
+                if k > accum_nbits or k > rem_bits:
+                    raise LZFSEError("FSE bit underflow")
+                accum_nbits -= k
+                rem_bits -= k
+                bits = accum >> accum_nbits
+                accum ^= bits << accum_nbits
+                state2 = lit_delta[state2] + bits
+            else:
+                state2 = lit_delta[state2]
 
             k = lit_k[state3]
             literals[i + 3] = lit_sym[state3]
-            state3 = lit_delta[state3] + lit_stream.pull(k)
+            if k:
+                if k > accum_nbits or k > rem_bits:
+                    raise LZFSEError("FSE bit underflow")
+                accum_nbits -= k
+                rem_bits -= k
+                bits = accum >> accum_nbits
+                accum ^= bits << accum_nbits
+                state3 = lit_delta[state3] + bits
+            else:
+                state3 = lit_delta[state3]
 
     # Decode L, M, D triplets and emit output
     if n_matches:
         lmd_stream = FSEInStream(
             src, lmd_end, lmd_start, lmd_bits, leading_pad_bytes=8
         )
+        f_pos = lmd_stream.pos
+        f_start = lmd_stream.buf_start
+        accum = lmd_stream.accum
+        accum_nbits = lmd_stream.accum_nbits
+        rem_bits = lmd_stream.remaining_bits
+        dst_extend = dst.extend
+        _copy_match = copy_match
 
         lit_pos = 0
         lit_limit = len(literals)
         d_val = -1
 
-        for _ in range(n_matches):
-            lmd_stream.flush()
+        with memoryview(literals) as lit_view:
+            for _ in range(n_matches):
+                if accum_nbits < 56:
+                    nbits = (63 - accum_nbits) & -8
+                    nbytes = nbits >> 3
+                    avail = f_pos - f_start
+                    if avail >= nbytes:
+                        new_pos = f_pos - nbytes
+                        accum = (accum << nbits) | from_bytes(
+                            src[new_pos:f_pos], "little"
+                        )
+                        f_pos = new_pos
+                    elif avail:
+                        accum = (accum << nbits) | (
+                            from_bytes(src[f_start:f_pos], "little")
+                            << (8 * (nbytes - avail))
+                        )
+                        f_pos = f_start
+                    else:
+                        accum <<= nbits
+                    accum_nbits += nbits
 
-            bits = lmd_stream.pull(l_tbits[l_state])
-            l_val = l_vbase[l_state] + (bits & l_vmask[l_state])
-            l_state = l_delta[l_state] + (bits >> l_vbits[l_state])
+                tb = l_tbits[l_state]
+                if tb:
+                    if tb > accum_nbits or tb > rem_bits:
+                        raise LZFSEError("FSE bit underflow")
+                    accum_nbits -= tb
+                    rem_bits -= tb
+                    bits = accum >> accum_nbits
+                    accum ^= bits << accum_nbits
+                else:
+                    bits = 0
+                l_val = l_vbase[l_state] + (bits & l_vmask[l_state])
+                l_state = l_delta[l_state] + (bits >> l_vbits[l_state])
 
-            if lit_pos + l_val > lit_limit:
-                raise LZFSEError("Literal length exceeds decoded literals buffer")
+                if lit_pos + l_val > lit_limit:
+                    raise LZFSEError("Literal length exceeds decoded literals buffer")
 
-            bits = lmd_stream.pull(m_tbits[m_state])
-            m_val = m_vbase[m_state] + (bits & m_vmask[m_state])
-            m_state = m_delta[m_state] + (bits >> m_vbits[m_state])
+                tb = m_tbits[m_state]
+                if tb:
+                    if tb > accum_nbits or tb > rem_bits:
+                        raise LZFSEError("FSE bit underflow")
+                    accum_nbits -= tb
+                    rem_bits -= tb
+                    bits = accum >> accum_nbits
+                    accum ^= bits << accum_nbits
+                else:
+                    bits = 0
+                m_val = m_vbase[m_state] + (bits & m_vmask[m_state])
+                m_state = m_delta[m_state] + (bits >> m_vbits[m_state])
 
-            bits = lmd_stream.pull(d_tbits[d_state])
-            new_d = d_vbase[d_state] + (bits & d_vmask[d_state])
-            d_state = d_delta[d_state] + (bits >> d_vbits[d_state])
-            if new_d:
-                d_val = new_d
+                tb = d_tbits[d_state]
+                if tb:
+                    if tb > accum_nbits or tb > rem_bits:
+                        raise LZFSEError("FSE bit underflow")
+                    accum_nbits -= tb
+                    rem_bits -= tb
+                    bits = accum >> accum_nbits
+                    accum ^= bits << accum_nbits
+                else:
+                    bits = 0
+                new_d = d_vbase[d_state] + (bits & d_vmask[d_state])
+                d_state = d_delta[d_state] + (bits >> d_vbits[d_state])
+                if new_d:
+                    d_val = new_d
 
-            if d_val <= 0 or d_val > len(dst) + l_val:
-                raise LZFSEError("Invalid match distance in LZFSE block")
+                if d_val <= 0 or d_val > len(dst) + l_val:
+                    raise LZFSEError("Invalid match distance in LZFSE block")
 
-            if l_val:
-                if max_dst_len is not None and len(dst) + l_val >= max_dst_len:
-                    dst.extend(literals[lit_pos : lit_pos + (max_dst_len - len(dst))])
-                    return lmd_end
-                dst.extend(literals[lit_pos : lit_pos + l_val])
-                lit_pos += l_val
+                if l_val:
+                    if max_dst_len is not None and len(dst) + l_val >= max_dst_len:
+                        dst_extend(lit_view[lit_pos : lit_pos + (max_dst_len - len(dst))])
+                        return lmd_end
+                    dst_extend(lit_view[lit_pos : lit_pos + l_val])
+                    lit_pos += l_val
 
-            if m_val:
-                if max_dst_len is not None and len(dst) + m_val >= max_dst_len:
-                    copy_match(dst, d_val, max_dst_len - len(dst))
-                    return lmd_end
-                copy_match(dst, d_val, m_val)
+                if m_val:
+                    if max_dst_len is not None and len(dst) + m_val >= max_dst_len:
+                        _copy_match(dst, d_val, max_dst_len - len(dst))
+                        return lmd_end
+                    _copy_match(dst, d_val, m_val)
 
     decoded_len = len(dst) - start_len
     if decoded_len != n_raw_bytes:
