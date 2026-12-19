@@ -13,6 +13,9 @@ pip install -e ".[dev]"
 ## Running Tests
 
 ```bash
+# Build the reference C implementation used by optional interoperability tests
+./scripts/setup_reference_lzfse.sh
+
 # Smoke test only
 pytest -v -m smoke
 
