@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  LZFSE_REF_DIR: ${{ runner.temp }}/lzfse-ref
+
 jobs:
   test:
     runs-on: ubuntu-latest

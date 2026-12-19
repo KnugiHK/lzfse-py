@@ -38,8 +38,27 @@ from lzfse._lzvn import (
     _OPC_UDEF,
 )
 
-REF_BIN = Path("/tmp/lzfse-ref/build/bin/lzfse")
-REF_LZVN_C = Path("/tmp/lzfse-ref/src/lzvn_decode_base.c")
+def _find_ref_dir() -> Path:
+    env_dir = os.environ.get("LZFSE_REF_DIR")
+    if env_dir:
+        return Path(env_dir)
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    cache_root = Path(xdg_cache) if xdg_cache else Path.home() / ".cache"
+    candidates = (
+        cache_root / "lzfse-ref",
+        Path("/tmp/lzfse-ref"),
+    )
+    for candidate in candidates:
+        if (candidate / "build" / "bin" / "lzfse").is_file() or (
+            candidate / "src" / "lzvn_decode_base.c"
+        ).is_file():
+            return candidate
+    return candidates[0]
+
+
+REF_DIR = _find_ref_dir()
+REF_BIN = REF_DIR / "build" / "bin" / "lzfse"
+REF_LZVN_C = REF_DIR / "src" / "lzvn_decode_base.c"
 
 HAS_REF_BIN = REF_BIN.is_file() and os.access(REF_BIN, os.X_OK)
 HAS_REF_SRC = REF_LZVN_C.is_file()
