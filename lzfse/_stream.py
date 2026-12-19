@@ -329,9 +329,10 @@ def compress_stream(
     compressor = LZFSECompressor(chunk_size=chunk_size)
     while True:
         chunk = reader.read(chunk_size)
-        if not chunk:
+        mv = as_byte_view(chunk)
+        if len(mv) == 0:
             break
-        out = compressor.compress(chunk)
+        out = compressor.compress(mv)
         if out:
             writer.write(out)
     tail = compressor.finish()
@@ -350,9 +351,10 @@ def decompress_stream(
     decompressor = LZFSEDecompressor()
     while True:
         chunk = reader.read(chunk_size)
-        if not chunk:
+        mv = as_byte_view(chunk)
+        if len(mv) == 0:
             break
-        out = decompressor.decompress(chunk)
+        out = decompressor.decompress(mv)
         if out:
             writer.write(out)
     tail = decompressor.finish()

@@ -314,6 +314,12 @@ def test_decompressor_errors_trailing_and_context_manager() -> None:
         with pytest.raises(TypeError):
             dec_trail.decompress(bad)  # type: ignore[arg-type]
 
+    # Context manager: successful exit on complete stream
+    with LZFSEDecompressor() as dec_ctx_ok:
+        ctx_out = dec_ctx_ok.decompress(VEC_V2)
+        assert dec_ctx_ok.finished
+    assert ctx_out == decompress(VEC_V2)
+
     # Context manager: clean exit on incomplete stream raises LZFSEError
     with pytest.raises(LZFSEError):
         with LZFSEDecompressor() as dec_ctx:
@@ -430,6 +436,30 @@ def test_compress_and_decompress_stream() -> None:
             compress_stream(io.BytesIO(), io.BytesIO(), chunk_size=bad_t)  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             decompress_stream(io.BytesIO(), io.BytesIO(), chunk_size=bad_t)  # type: ignore[arg-type]
+
+    # Non-buffer falsy reads must raise TypeError rather than being treated as EOF
+    class _ChunkReader:
+        def __init__(self, items: list[object]) -> None:
+            self._items = iter(items)
+
+        def read(self, _size: int = -1) -> object:
+            return next(self._items, b"")
+
+    for bad_eof in (None, "", [], 0):
+        with pytest.raises(TypeError):
+            compress_stream(_ChunkReader([bad_eof]), io.BytesIO())  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            decompress_stream(_ChunkReader([VEC_UNCOMPRESSED[:-4], bad_eof]), io.BytesIO())  # type: ignore[arg-type]
+
+    # Empty buffer-like EOF values (bytearray / memoryview) terminate cleanly
+    for eof_buf in (bytearray(), memoryview(b"")):
+        comp_out = io.BytesIO()
+        compress_stream(_ChunkReader([b"ok", eof_buf]), comp_out)  # type: ignore[arg-type]
+        assert decompress(comp_out.getvalue()) == b"ok"
+
+        decomp_out = io.BytesIO()
+        decompress_stream(_ChunkReader([VEC_UNCOMPRESSED, eof_buf]), decomp_out)  # type: ignore[arg-type]
+        assert decomp_out.getvalue() == decompress(VEC_UNCOMPRESSED)
 
 
 class _CustomPath:

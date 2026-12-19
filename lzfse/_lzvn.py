@@ -473,7 +473,7 @@ def encode_lzvn(src: bytes) -> bytes:
 
 def lzvn_compress(data: BufferLike) -> bytes:
     """Compress data into a standalone raw LZVN stream ending with EOS."""
-    mv = memoryview(data)
+    mv = as_byte_view(data)
     return encode_lzvn(mv.tobytes())
 
 
