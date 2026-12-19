@@ -353,6 +353,7 @@ def _encode_lzfse(src: bytes) -> bytes:
     pos = 0
     encode_end = src_len - 4
     miss_streak = 0
+    skip_counter = 0
 
     while pos <= encode_end:
         key = unpack_u32(src, pos)[0]
@@ -396,7 +397,14 @@ def _encode_lzfse(src: bytes) -> bytes:
                 del refs[4:]
 
         if best_len == 0:
-            miss_streak += 1
+            if pending is None:
+                skip_counter += 1
+                step = 1 + (skip_counter >> 5)
+                if step > 4:
+                    step = 4
+            else:
+                step = 1
+            miss_streak += step
             if pending is None and miss_streak >= _RAW_ABORT_THRESHOLD:
                 if block_has_match:
                     flush_block()
@@ -407,7 +415,7 @@ def _encode_lzfse(src: bytes) -> bytes:
                     d_values.clear()
                     src_literal = block_raw_start
 
-                probe = pos + 1
+                probe = pos + step
                 found_pos = -1
                 while probe <= encode_end:
                     pkey = unpack_u32(src, probe)[0]
@@ -433,19 +441,22 @@ def _encode_lzfse(src: bytes) -> bytes:
                 block_raw_start = src_literal = found_pos
                 pos = found_pos
                 miss_streak = 0
+                skip_counter = 0
                 continue
 
             if pos - src_literal > 8 * _MAX_L_VALUE:
                 if pending is not None:
                     push_match(*pending)
                     pending = None
+                    skip_counter = 0
                     pos = max(pos + 1, src_literal)
                     continue
                 push_literals(_MAX_L_VALUE)
-            pos += 1
+            pos += step
             continue
 
         miss_streak = 0
+        skip_counter = 0
         m_pos = pos
         m_ref = best_ref
         while m_pos > src_literal and m_ref > 0 and src[m_ref - 1] == src[m_pos - 1]:
