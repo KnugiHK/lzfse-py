@@ -1,6 +1,6 @@
 # lzfse-py
 
-Pure-Python implementation of Apple's LZFSE and LZVN compression algorithms — zero dependencies, typed, Python 3.11+.
+Pure-Python implementation of Apple's LZFSE and LZVN compression algorithms — zero dependencies, typed, hardened, Python 3.11+.
 
 ## Features
 
