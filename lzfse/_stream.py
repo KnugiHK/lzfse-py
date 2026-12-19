@@ -27,6 +27,7 @@ from ._lzvn import decode_lzvn
 
 _EOS_BYTES = struct.pack("<I", _MAGIC_ENDOFSTREAM)
 _HISTORY_SIZE = _MAX_D_VALUE
+_DEFAULT_DECOMPRESS_CHUNK_SIZE = 65536
 
 
 def _validate_chunk_size(chunk_size: int) -> None:
@@ -123,71 +124,74 @@ class LZFSEDecompressor:
         """Whether the end-of-stream marker (``bvx$``) has been consumed."""
         return self._finished
 
-    def decompress(self, data: BufferLike) -> bytes:
-        """Feed compressed bytes and return newly decoded output from complete blocks."""
-        mv = as_byte_view(data)
+    def _decompress_blocks(self, mv: memoryview) -> Iterator[bytes]:
+        """Feed a validated byte memoryview and yield decoded bytes one block at a time."""
         if self._finished or len(mv) == 0:
-            return b""
+            return
 
         self._in_buf.extend(mv)
         if self._pending_size is not None and len(self._in_buf) < self._pending_size:
-            return b""
+            return
         self._pending_size = None
 
-        src = memoryview(self._in_buf)
-        src_len = len(src)
-        pos = 0
-        start_len = len(self._history)
         max_length = self._max_length
 
-        try:
-            while True:
-                avail = src_len - pos
-                if avail < 4:
+        while True:
+            pos = 0
+            block_start = len(self._history)
+            finished = False
+            src = memoryview(self._in_buf)
+            try:
+                src_len = len(src)
+                if src_len < 4:
                     break
 
-                magic = int.from_bytes(src[pos : pos + 4], "little")
+                magic = int.from_bytes(src[0:4], "little")
 
                 if magic == _MAGIC_ENDOFSTREAM:
-                    pos += 4
                     self._finished = True
-                    break
+                    finished = True
 
-                if magic == _MAGIC_UNCOMPRESSED:
-                    if avail < 8:
+                elif magic == _MAGIC_UNCOMPRESSED:
+                    if src_len < 8:
                         break
-                    n_raw = int.from_bytes(src[pos + 4 : pos + 8], "little")
-                    if max_length is not None and n_raw > max_length - self._total_output:
+                    n_raw = int.from_bytes(src[4:8], "little")
+                    if (
+                        max_length is not None
+                        and n_raw > max_length - self._total_output
+                    ):
                         raise LZFSEError("Decompressed output exceeds max_length")
                     total = 8 + n_raw
-                    if avail < total:
+                    if src_len < total:
                         self._pending_size = total
                         break
-                    self._history.extend(src[pos + 8 : pos + total])
+                    self._history.extend(src[8:total])
                     self._total_output += n_raw
-                    pos += total
+                    pos = total
 
                 elif magic == _MAGIC_COMPRESSED_LZVN:
-                    if avail < 12:
+                    if src_len < 12:
                         break
-                    n_raw = int.from_bytes(src[pos + 4 : pos + 8], "little")
-                    n_payload = int.from_bytes(src[pos + 8 : pos + 12], "little")
+                    n_raw = int.from_bytes(src[4:8], "little")
+                    n_payload = int.from_bytes(src[8:12], "little")
                     if n_raw == 0 or n_payload == 0:
                         raise LZFSEError("Invalid empty LZVN block")
-                    if max_length is not None and n_raw > max_length - self._total_output:
+                    if (
+                        max_length is not None
+                        and n_raw > max_length - self._total_output
+                    ):
                         raise LZFSEError("Decompressed output exceeds max_length")
                     total = 12 + n_payload
-                    if avail < total:
+                    if src_len < total:
                         self._pending_size = total
                         break
-                    block_start = len(self._history)
                     remaining = (
                         None if max_length is None else max_length - self._total_output
                     )
                     decode_lzvn(
                         src,
-                        pos + 12,
-                        pos + total,
+                        12,
+                        total,
                         self._history,
                         n_raw,
                         max_dst_len=(
@@ -200,11 +204,11 @@ class LZFSEDecompressor:
                     if remaining is not None and produced > remaining:
                         raise LZFSEError("Decompressed output exceeds max_length")
                     self._total_output += produced
-                    pos += total
+                    pos = total
 
                 elif magic == _MAGIC_COMPRESSED_V1:
                     header_size = _V1_HEADER_STRUCT.size
-                    if avail < header_size:
+                    if src_len < header_size:
                         break
                     (
                         n_raw_bytes,
@@ -223,7 +227,7 @@ class LZFSEDecompressor:
                         d_freq,
                         literal_freq,
                         _,
-                    ) = _parse_v1_header(src, pos, src_len)
+                    ) = _parse_v1_header(src, 0, src_len)
                     _validate_lzfse_header(
                         n_literals,
                         n_matches,
@@ -242,16 +246,15 @@ class LZFSEDecompressor:
                     ):
                         raise LZFSEError("Decompressed output exceeds max_length")
                     total = header_size + n_lit_payload + n_lmd_payload
-                    if avail < total:
+                    if src_len < total:
                         self._pending_size = total
                         break
-                    block_start = len(self._history)
                     remaining = (
                         None if max_length is None else max_length - self._total_output
                     )
                     pos = _decode_lzfse_block(
                         src,
-                        pos,
+                        0,
                         src_len,
                         self._history,
                         is_v2=False,
@@ -268,13 +271,13 @@ class LZFSEDecompressor:
 
                 elif magic == _MAGIC_COMPRESSED_V2:
                     prefix_size = _V2_PREFIX_STRUCT.size
-                    if avail < prefix_size:
+                    if src_len < prefix_size:
                         break
-                    _, _, _, _, v2 = _V2_PREFIX_STRUCT.unpack_from(src, pos)
+                    _, _, _, _, v2 = _V2_PREFIX_STRUCT.unpack_from(src, 0)
                     header_size = v2 & 0xFFFFFFFF
                     if header_size < prefix_size:
                         raise LZFSEError("Invalid LZFSE v2 block header size")
-                    if avail < header_size:
+                    if src_len < header_size:
                         break
                     (
                         n_raw_bytes,
@@ -293,7 +296,7 @@ class LZFSEDecompressor:
                         d_freq,
                         literal_freq,
                         _,
-                    ) = _parse_v2_header(src, pos, src_len)
+                    ) = _parse_v2_header(src, 0, src_len)
                     _validate_lzfse_header(
                         n_literals,
                         n_matches,
@@ -312,16 +315,15 @@ class LZFSEDecompressor:
                     ):
                         raise LZFSEError("Decompressed output exceeds max_length")
                     total = header_size + n_lit_payload + n_lmd_payload
-                    if avail < total:
+                    if src_len < total:
                         self._pending_size = total
                         break
-                    block_start = len(self._history)
                     remaining = (
                         None if max_length is None else max_length - self._total_output
                     )
                     pos = _decode_lzfse_block(
                         src,
-                        pos,
+                        0,
                         src_len,
                         self._history,
                         is_v2=True,
@@ -338,21 +340,36 @@ class LZFSEDecompressor:
 
                 else:
                     raise LZFSEError(f"Unknown LZFSE block magic: 0x{magic:08x}")
-        finally:
-            src.release()
+            finally:
+                src.release()
 
-        new_out = bytes(self._history[start_len:])
-        if self._finished:
-            self._in_buf.clear()
-            self._history.clear()
-            self._pending_size = None
-        else:
-            if pos:
-                del self._in_buf[:pos]
+            if finished:
+                self._in_buf.clear()
+                self._history.clear()
+                self._pending_size = None
+                return
+
+            del self._in_buf[:pos]
+            block_out = b""
+            if len(self._history) > block_start:
+                with memoryview(self._history) as hist_view:
+                    block_out = bytes(hist_view[block_start:])
             if len(self._history) > _HISTORY_SIZE:
                 del self._history[:-_HISTORY_SIZE]
+            if block_out:
+                yield block_out
 
-        return new_out
+    def decompress(self, data: BufferLike) -> bytes:
+        """Feed compressed bytes and return newly decoded output from complete blocks."""
+        mv = as_byte_view(data)
+        if self._finished or len(mv) == 0:
+            return b""
+        chunks = list(self._decompress_blocks(mv))
+        if not chunks:
+            return b""
+        if len(chunks) == 1:
+            return chunks[0]
+        return b"".join(chunks)
 
     def finish(self) -> bytes:
         """Validate that the stream reached ``bvx$`` and return any trailing bytes."""
@@ -399,9 +416,9 @@ def decompress_iter(
 
     def _generate() -> Iterator[bytes]:
         for chunk in chunks:
-            out = decompressor.decompress(chunk)
-            if out:
-                yield out
+            mv = as_byte_view(chunk)
+            if not decompressor.finished and len(mv) > 0:
+                yield from decompressor._decompress_blocks(mv)
         tail = decompressor.finish()
         if tail:
             yield tail
@@ -435,7 +452,7 @@ def decompress_stream(
     reader: BinaryIO,
     writer: BinaryIO,
     *,
-    chunk_size: int = 1 << 20,
+    chunk_size: int = _DEFAULT_DECOMPRESS_CHUNK_SIZE,
     max_length: int | None = None,
 ) -> None:
     """Decompress an LZFSE stream from reader into writer."""
@@ -446,9 +463,9 @@ def decompress_stream(
         mv = as_byte_view(chunk)
         if len(mv) == 0:
             break
-        out = decompressor.decompress(mv)
-        if out:
-            writer.write(out)
+        if not decompressor.finished:
+            for block_out in decompressor._decompress_blocks(mv):
+                writer.write(block_out)
     tail = decompressor.finish()
     if tail:
         writer.write(tail)
@@ -495,7 +512,7 @@ def decompress_file(
     src: str | os.PathLike[str],
     dst: str | os.PathLike[str],
     *,
-    chunk_size: int = 1 << 20,
+    chunk_size: int = _DEFAULT_DECOMPRESS_CHUNK_SIZE,
     max_length: int | None = None,
 ) -> None:
     """Decompress LZFSE file at src to dst."""

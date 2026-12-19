@@ -656,3 +656,48 @@ def test_streaming_max_length_amplifying_stream_stops_early(tmp_path: Path) -> N
         tracemalloc.stop()
 
     assert peak < 4 * 1024 * 1024
+
+
+def test_streaming_per_block_emission_bounds_memory_on_102mb_bomb() -> None:
+    import tracemalloc
+
+    # Compact ~102 MiB bvx2 stream (408 x 256 KiB blocks)
+    single_block = compress(b"\x00" * 262_144)[:-4]
+    bomb = single_block * 408 + b"bvx$"
+    expected_total = 408 * 262_144
+    assert expected_total == 106_954_752
+    assert len(bomb) < 200_000
+
+    class _CountingSink:
+        def __init__(self) -> None:
+            self.total = 0
+
+        def write(self, data: bytes) -> int:
+            self.total += len(data)
+            return len(data)
+
+    # 1. decompress_stream with max_length=None stays bounded well under 8 MiB
+    sink = _CountingSink()
+    tracemalloc.start()
+    try:
+        decompress_stream(io.BytesIO(bomb), sink)  # type: ignore[arg-type]
+        _, stream_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert sink.total == expected_total
+    assert stream_peak < 8 * 1024 * 1024
+
+    # 2. decompress_iter fed as a single chunk yields 408 individual blocks in O(block) memory
+    block_count = 0
+    iter_total = 0
+    tracemalloc.start()
+    try:
+        for chunk in decompress_iter([bomb]):
+            block_count += 1
+            iter_total += len(chunk)
+        _, iter_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert block_count == 408
+    assert iter_total == expected_total
+    assert iter_peak < 8 * 1024 * 1024

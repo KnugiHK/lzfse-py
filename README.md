@@ -55,8 +55,9 @@ lzfse-py d file.lzfse
 lzfse-py c file -o compressed.bin -f
 lzfse-py d compressed.bin -o restored.bin
 
-# Enforce a maximum decompressed output size in bytes (exits non-zero if exceeded)
+# Override the default 64 MiB decompression output cap (BYTES or 'unlimited')
 lzfse-py d compressed.bin --max-output 1048576
+lzfse-py d large.lzfse --max-output unlimited
 
 # Read from stdin / write to stdout using `-`
 lzfse-py c - < file > file.lzfse
@@ -101,10 +102,10 @@ python -m lzfse c file
 ### Stream & File Helpers
 
 - `lzfse.compress_stream(reader: BinaryIO, writer: BinaryIO, *, chunk_size: int = 1 << 20) -> None`
-- `lzfse.decompress_stream(reader: BinaryIO, writer: BinaryIO, *, chunk_size: int = 1 << 20, max_length: int | None = None) -> None`
-  Stream helpers reading from `reader` and writing incrementally to `writer` without closing or seeking either stream. `decompress_stream` raises `LZFSEError` if decoded output exceeds `max_length`.
+- `lzfse.decompress_stream(reader: BinaryIO, writer: BinaryIO, *, chunk_size: int = 65536, max_length: int | None = None) -> None`
+  Stream helpers reading from `reader` and writing incrementally to `writer` without closing or seeking either stream. `decompress_stream` emits one decoded block at a time and raises `LZFSEError` if decoded output exceeds `max_length`.
 - `lzfse.compress_file(src: str | os.PathLike[str], dst: str | os.PathLike[str], *, chunk_size: int = 1 << 20) -> None`
-- `lzfse.decompress_file(src: str | os.PathLike[str], dst: str | os.PathLike[str], *, chunk_size: int = 1 << 20, max_length: int | None = None) -> None`
+- `lzfse.decompress_file(src: str | os.PathLike[str], dst: str | os.PathLike[str], *, chunk_size: int = 65536, max_length: int | None = None) -> None`
   Convenience file helpers accepting path strings or `os.PathLike` objects. `decompress_file` raises `LZFSEError` if decoded output exceeds `max_length`.
 
 ### Standalone LZVN & Block Inspection

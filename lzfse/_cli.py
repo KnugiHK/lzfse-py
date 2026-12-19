@@ -8,16 +8,30 @@ import errno
 import os
 import secrets
 import stat
+import struct
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import BinaryIO
 
+from ._decode import (
+    _MAGIC_COMPRESSED_LZVN,
+    _MAGIC_COMPRESSED_V1,
+    _MAGIC_COMPRESSED_V2,
+    _MAGIC_ENDOFSTREAM,
+    _MAGIC_UNCOMPRESSED,
+    _V1_HEADER_STRUCT,
+    _V1_PREFIX_STRUCT,
+    _V2_PREFIX_STRUCT,
+)
 from ._fse import LZFSEError
 from ._stream import _open_output_file, compress_stream, decompress_stream
 
 PROG = "lzfse-py"
 LZFSE_SUFFIX = ".lzfse"
+DEFAULT_MAX_OUTPUT = 64 * 1024 * 1024
+_V1_PRESCAN_REST = struct.Struct("<6I")
+_V2_PRESCAN_REST = struct.Struct("<IQQQ")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -51,10 +65,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-output",
-        type=int,
+        type=str,
         default=None,
-        metavar="BYTES",
-        help="Maximum decompressed output size in bytes (mode 'd' only)",
+        metavar="BYTES|unlimited",
+        help=(
+            "Maximum decompressed output size in bytes, or 'unlimited' "
+            f"(mode 'd' only; default: {DEFAULT_MAX_OUTPUT})"
+        ),
     )
     return parser
 
@@ -131,6 +148,94 @@ def _check_not_symlink_for_replace(path: Path) -> None:
         os.close(fd)
 
 
+def _prescan_stream_raw_size(reader: BinaryIO, max_output: int) -> None:
+    """Reject oversized seekable streams by summing block header raw sizes in O(1) memory."""
+    try:
+        if not reader.seekable():
+            return
+        start_pos = reader.tell()
+    except OSError:
+        return
+
+    try:
+        total_raw = 0
+        v1_rest_size = _V1_PREFIX_STRUCT.size - 4
+        v1_hdr_tail = _V1_HEADER_STRUCT.size - _V1_PREFIX_STRUCT.size
+        v2_rest_size = _V2_PREFIX_STRUCT.size - 4
+
+        while True:
+            magic_bytes = reader.read(4)
+            if len(magic_bytes) < 4:
+                return
+            magic = int.from_bytes(magic_bytes, "little")
+
+            if magic == _MAGIC_ENDOFSTREAM:
+                return
+
+            if magic == _MAGIC_UNCOMPRESSED:
+                raw_hdr = reader.read(4)
+                if len(raw_hdr) < 4:
+                    return
+                n_raw = int.from_bytes(raw_hdr, "little")
+                total_raw += n_raw
+                if total_raw > max_output:
+                    raise LZFSEError("Decompressed output exceeds max_length")
+                reader.seek(n_raw, os.SEEK_CUR)
+
+            elif magic == _MAGIC_COMPRESSED_LZVN:
+                lzvn_hdr = reader.read(8)
+                if len(lzvn_hdr) < 8:
+                    return
+                n_raw = int.from_bytes(lzvn_hdr[0:4], "little")
+                n_payload = int.from_bytes(lzvn_hdr[4:8], "little")
+                total_raw += n_raw
+                if total_raw > max_output:
+                    raise LZFSEError("Decompressed output exceeds max_length")
+                reader.seek(n_payload, os.SEEK_CUR)
+
+            elif magic == _MAGIC_COMPRESSED_V1:
+                v1_hdr = reader.read(v1_rest_size)
+                if len(v1_hdr) < v1_rest_size:
+                    return
+                n_raw_bytes, _, _, _, n_lit_payload, n_lmd_payload = (
+                    _V1_PRESCAN_REST.unpack(v1_hdr)
+                )
+                total_raw += n_raw_bytes
+                if total_raw > max_output:
+                    raise LZFSEError("Decompressed output exceeds max_length")
+                reader.seek(v1_hdr_tail + n_lit_payload + n_lmd_payload, os.SEEK_CUR)
+
+            elif magic == _MAGIC_COMPRESSED_V2:
+                v2_hdr = reader.read(v2_rest_size)
+                if len(v2_hdr) < v2_rest_size:
+                    return
+                n_raw_bytes, v0, v1, v2 = _V2_PRESCAN_REST.unpack(v2_hdr)
+                header_size = v2 & 0xFFFFFFFF
+                if header_size < _V2_PREFIX_STRUCT.size:
+                    return
+                n_lit_payload = (v0 >> 20) & 0xFFFFF
+                n_lmd_payload = (v1 >> 40) & 0xFFFFF
+                total_raw += n_raw_bytes
+                if total_raw > max_output:
+                    raise LZFSEError("Decompressed output exceeds max_length")
+                reader.seek(
+                    (header_size - _V2_PREFIX_STRUCT.size)
+                    + n_lit_payload
+                    + n_lmd_payload,
+                    os.SEEK_CUR,
+                )
+
+            else:
+                return
+    except OSError:
+        return
+    finally:
+        try:
+            reader.seek(start_pos)
+        except OSError:
+            pass
+
+
 def _run_stream(
     mode: str,
     reader: BinaryIO,
@@ -148,8 +253,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run the lzfse-py CLI and return a process exit code."""
     args = _build_parser().parse_args(argv)
 
-    if args.max_output is not None and args.max_output < 0:
-        return _error("--max-output must be non-negative")
+    if args.mode == "c":
+        if args.max_output is not None:
+            return _error("--max-output is only valid in decompress mode ('d')")
+        effective_max_output: int | None = None
+        using_default_limit = False
+    elif args.max_output is None:
+        effective_max_output = DEFAULT_MAX_OUTPUT
+        using_default_limit = True
+    elif args.max_output.strip().lower() == "unlimited":
+        effective_max_output = None
+        using_default_limit = False
+    else:
+        try:
+            parsed_max = int(args.max_output)
+        except ValueError:
+            return _error(
+                f"invalid --max-output value '{args.max_output}' "
+                "(expected non-negative integer or 'unlimited')"
+            )
+        if parsed_max < 0:
+            return _error("--max-output must be non-negative")
+        effective_max_output = parsed_max
+        using_default_limit = False
 
     if args.file != "-":
         input_path = Path(args.file)
@@ -183,24 +309,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if output_path is None:
             with reader_cm as reader:
-                _run_stream(args.mode, reader, sys.stdout.buffer, args.max_output)
+                if args.mode == "d" and effective_max_output is not None:
+                    _prescan_stream_raw_size(reader, effective_max_output)
+                _run_stream(
+                    args.mode, reader, sys.stdout.buffer, effective_max_output
+                )
                 sys.stdout.buffer.flush()
             return 0
 
         if not args.force:
             with reader_cm as reader:
+                if args.mode == "d" and effective_max_output is not None:
+                    _prescan_stream_raw_size(reader, effective_max_output)
                 with _open_output_file(output_path, overwrite=False) as writer:
                     created_path = output_path
-                    _run_stream(args.mode, reader, writer, args.max_output)
+                    _run_stream(args.mode, reader, writer, effective_max_output)
             return 0
 
         try:
             st = os.lstat(output_path)
         except FileNotFoundError:
             with reader_cm as reader:
+                if args.mode == "d" and effective_max_output is not None:
+                    _prescan_stream_raw_size(reader, effective_max_output)
                 with _open_output_file(output_path, overwrite=True) as writer:
                     created_path = output_path
-                    _run_stream(args.mode, reader, writer, args.max_output)
+                    _run_stream(args.mode, reader, writer, effective_max_output)
             return 0
 
         if stat.S_ISLNK(st.st_mode):
@@ -210,17 +344,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if stat.S_ISREG(st.st_mode):
             with reader_cm as reader:
+                if args.mode == "d" and effective_max_output is not None:
+                    _prescan_stream_raw_size(reader, effective_max_output)
                 tmp_path, writer = _open_temp_output(output_path)
                 with writer:
-                    _run_stream(args.mode, reader, writer, args.max_output)
+                    _run_stream(args.mode, reader, writer, effective_max_output)
             _check_not_symlink_for_replace(output_path)
             os.replace(tmp_path, output_path)
             tmp_path = None
             return 0
 
         with reader_cm as reader:
+            if args.mode == "d" and effective_max_output is not None:
+                _prescan_stream_raw_size(reader, effective_max_output)
             with _open_output_file(output_path, overwrite=True) as writer:
-                _run_stream(args.mode, reader, writer, args.max_output)
+                _run_stream(args.mode, reader, writer, effective_max_output)
         return 0
 
     except FileExistsError:
@@ -236,6 +374,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             tmp_path.unlink(missing_ok=True)
         if created_path is not None:
             created_path.unlink(missing_ok=True)
+        if using_default_limit and "exceeds max_length" in str(exc):
+            return _error(
+                f"{exc} (default limit {DEFAULT_MAX_OUTPUT} bytes; "
+                "use --max-output BYTES or --max-output unlimited to override)"
+            )
         return _error(str(exc))
     except OSError as exc:
         if tmp_path is not None:

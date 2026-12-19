@@ -280,3 +280,78 @@ def test_cli_max_output_streaming_and_cleanup(
     assert proc.returncode == 1
     assert b"exceeds max_length" in proc.stderr
     assert len(proc.stdout) <= 4096
+
+
+def test_cli_max_output_mode_validation_and_default_cap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tracemalloc
+
+    # Reject --max-output in compress mode without creating output
+    src_txt = tmp_path / "sample.txt"
+    src_txt.write_bytes(b"hello lzfse")
+    comp_out = tmp_path / "sample.txt.lzfse"
+    for val in ("1024", "unlimited"):
+        assert main(["c", str(src_txt), "--max-output", val]) == 1
+        assert "only valid in decompress mode" in capsys.readouterr().err
+        assert not comp_out.exists()
+
+    # Reject non-integer --max-output values
+    src_lzfse = tmp_path / "sample.lzfse"
+    src_lzfse.write_bytes(compress(b"hello lzfse"))
+    assert main(["d", str(src_lzfse), "--max-output", "abc"]) == 1
+    assert "invalid --max-output" in capsys.readouterr().err
+
+    # 102 MiB compact bvx2 bomb
+    single_block = compress(b"\x00" * 262_144)[:-4]
+    bomb = single_block * 408 + b"bvx$"
+    bomb_path = tmp_path / "bomb102.lzfse"
+    bomb_path.write_bytes(bomb)
+    default_out = tmp_path / "bomb102"
+
+    # Default CLI path (no --max-output) rejects via header pre-scan with zero output file
+    tracemalloc.start()
+    try:
+        assert main(["d", str(bomb_path)]) == 1
+        _, default_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    err = capsys.readouterr().err
+    assert "exceeds max_length" in err
+    assert "default limit" in err
+    assert "--max-output" in err
+    assert not default_out.exists()
+    assert default_peak < 4 * 1024 * 1024
+
+    # Default CLI path via stdin (non-seekable) also fails cleanly
+    proc = subprocess.run(
+        [sys.executable, "-m", "lzfse", "d", "-"],
+        cwd=ROOT,
+        input=bomb,
+        capture_output=True,
+    )
+    assert proc.returncode == 1
+    assert b"default limit" in proc.stderr
+
+    # Explicit --max-output unlimited succeeds in bounded memory
+    unlimited_out = tmp_path / "unlimited.bin"
+    tracemalloc.start()
+    try:
+        assert (
+            main(
+                [
+                    "d",
+                    str(bomb_path),
+                    "-o",
+                    str(unlimited_out),
+                    "--max-output",
+                    "unlimited",
+                ]
+            )
+            == 0
+        )
+        _, unlimited_peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert unlimited_out.stat().st_size == 408 * 262_144
+    assert unlimited_peak < 8 * 1024 * 1024
