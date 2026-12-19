@@ -477,9 +477,31 @@ def lzvn_compress(data: BufferLike) -> bytes:
     return encode_lzvn(mv.tobytes())
 
 
-def lzvn_decompress(data: BufferLike) -> bytes:
-    """Decompress a standalone raw LZVN stream and return the uncompressed bytes."""
+def lzvn_decompress(
+    data: BufferLike,
+    *,
+    max_length: int | None = None,
+) -> bytes:
+    """Decompress a standalone raw LZVN stream and return the uncompressed bytes.
+
+    If ``max_length`` is given, raise ``LZFSEError`` as soon as decompressed
+    output exceeds ``max_length`` bytes.
+    """
+    if max_length is not None:
+        if isinstance(max_length, bool) or not isinstance(max_length, int):
+            raise TypeError("max_length must be an int or None")
+        if max_length < 0:
+            raise ValueError("max_length must be non-negative")
     mv = as_byte_view(data)
     dst = bytearray()
-    decode_lzvn(mv, 0, len(mv), dst, None)
+    decode_lzvn(
+        mv,
+        0,
+        len(mv),
+        dst,
+        None,
+        max_dst_len=None if max_length is None else max_length + 1,
+    )
+    if max_length is not None and len(dst) > max_length:
+        raise LZFSEError("Decompressed output exceeds max_length")
     return bytes(dst)

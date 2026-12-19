@@ -499,3 +499,124 @@ def test_compress_and_decompress_file(tmp_path: Path) -> None:
     # Missing source file propagates FileNotFoundError
     with pytest.raises(FileNotFoundError):
         decompress_file(tmp_path / "missing.lzfse", never_created)
+
+
+def test_streaming_max_length_validation_and_bounds(tmp_path: Path) -> None:
+    # Validation errors on LZFSEDecompressor, decompress_iter (eager), decompress_stream, decompress_file
+    for bad_type in (True, False, 1.5, "10"):
+        with pytest.raises(TypeError):
+            LZFSEDecompressor(max_length=bad_type)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            decompress_iter([], max_length=bad_type)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            decompress_stream(io.BytesIO(), io.BytesIO(), max_length=bad_type)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            decompress_file(tmp_path / "in.lzfse", tmp_path / "out.bin", max_length=bad_type)  # type: ignore[arg-type]
+
+    for bad_val in (-1, -100):
+        with pytest.raises(ValueError):
+            LZFSEDecompressor(max_length=bad_val)
+        with pytest.raises(ValueError):
+            decompress_iter([], max_length=bad_val)
+        with pytest.raises(ValueError):
+            decompress_stream(io.BytesIO(), io.BytesIO(), max_length=bad_val)
+        never_dst = tmp_path / "never_created.bin"
+        with pytest.raises(ValueError):
+            decompress_file(tmp_path / "in.lzfse", never_dst, max_length=bad_val)
+        assert not never_dst.exists()
+
+    # max_length=0 allows empty stream and rejects non-empty output
+    dec_empty = LZFSEDecompressor(max_length=0)
+    assert dec_empty.decompress(VEC_EMPTY) == b""
+    assert dec_empty.finish() == b""
+
+    # Exact fit and off-by-one across all block types (bvx-, bvxn, bvx1, bvx2)
+    v1_stream = bvx2_to_bvx1_stream(VEC_V2)
+    vectors = [
+        (VEC_UNCOMPRESSED, decompress(VEC_UNCOMPRESSED)),
+        (VEC_LZVN, decompress(VEC_LZVN)),
+        (v1_stream, decompress(v1_stream)),
+        (VEC_V2, decompress(VEC_V2)),
+    ]
+    for encoded, expected in vectors:
+        dec_ok = LZFSEDecompressor(max_length=len(expected))
+        out = b"".join(dec_ok.decompress(piece) for piece in _iter_slices(encoded, (3, 17, 128)))
+        assert dec_ok.finish() == b""
+        assert out == expected
+
+        dec_over = LZFSEDecompressor(max_length=len(expected) - 1)
+        with pytest.raises(LZFSEError, match="exceeds max_length"):
+            for piece in _iter_slices(encoded, (3, 17, 128)):
+                dec_over.decompress(piece)
+
+        dec_zero = LZFSEDecompressor(max_length=0)
+        with pytest.raises(LZFSEError, match="exceeds max_length"):
+            dec_zero.decompress(encoded)
+
+    # Multi-block cumulative enforcement: remaining hits 0 then next non-empty block arrives
+    b1 = b"bvx-" + struct.pack("<I", 4) + b"abcd"
+    b2 = b"bvx-" + struct.pack("<I", 1) + b"e"
+    dec_cum = LZFSEDecompressor(max_length=4)
+    assert dec_cum.decompress(b1) == b"abcd"
+    with pytest.raises(LZFSEError, match="exceeds max_length"):
+        dec_cum.decompress(b2)
+
+    # Lying header n_raw_bytes smaller than actual decoded LMD output stops early and raises
+    mutated_v2 = bytearray(VEC_V2)
+    struct.pack_into("<I", mutated_v2, 4, 0)
+    dec_lie_zero = LZFSEDecompressor(max_length=0)
+    with pytest.raises(LZFSEError, match="exceeds max_length"):
+        dec_lie_zero.decompress(mutated_v2)
+
+    struct.pack_into("<I", mutated_v2, 4, 8)
+    dec_lie_small = LZFSEDecompressor(max_length=16)
+    with pytest.raises(LZFSEError, match="exceeds max_length"):
+        dec_lie_small.decompress(mutated_v2)
+
+
+def test_streaming_max_length_amplifying_stream_stops_early(tmp_path: Path) -> None:
+    import tracemalloc
+
+    # ~100 KB LZVN payload expanding to ~13.55 MB (4 + 50,000 * 271 bytes)
+    lzvn_payload = b"\xe1A\x00\x01" + (b"\xf0\xff" * 50000) + b"\x06\x00\x00\x00\x00\x00\x00\x00"
+    raw_len = 4 + 50000 * 271
+    assert raw_len > 13_000_000
+    assert 95_000 < len(lzvn_payload) < 105_000
+
+    bomb_stream = b"bvxn" + struct.pack("<II", raw_len, len(lzvn_payload)) + lzvn_payload + b"bvx$"
+    limit = 4096
+
+    # Also test a lying n_raw_bytes header (rejected by decode_lzvn bounds check without expanding)
+    lying_bomb = b"bvxn" + struct.pack("<II", 1, len(lzvn_payload)) + lzvn_payload + b"bvx$"
+
+    tracemalloc.start()
+    try:
+        dec = LZFSEDecompressor(max_length=limit)
+        with pytest.raises(LZFSEError, match="exceeds max_length"):
+            dec.decompress(bomb_stream)
+
+        with pytest.raises(LZFSEError, match="exceeds max_length"):
+            list(decompress_iter(_iter_slices(bomb_stream, (1024, 4096)), max_length=limit))
+
+        out_buf = io.BytesIO()
+        with pytest.raises(LZFSEError, match="exceeds max_length"):
+            decompress_stream(io.BytesIO(bomb_stream), out_buf, chunk_size=2048, max_length=limit)
+        assert len(out_buf.getvalue()) <= limit
+
+        src_file = tmp_path / "bomb.lzfse"
+        dst_file = tmp_path / "bomb.out"
+        src_file.write_bytes(bomb_stream)
+        with pytest.raises(LZFSEError, match="exceeds max_length"):
+            decompress_file(src_file, dst_file, chunk_size=2048, max_length=limit)
+        assert dst_file.stat().st_size <= limit
+
+        # Lying n_raw_bytes must also abort early without materializing ~13.5 MB
+        dec_lie = LZFSEDecompressor(max_length=limit)
+        with pytest.raises(LZFSEError):
+            dec_lie.decompress(lying_bomb)
+
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 4 * 1024 * 1024

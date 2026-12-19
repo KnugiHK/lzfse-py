@@ -136,3 +136,44 @@ def test_lzvn_buffer_types_and_type_errors() -> None:
 def test_lzvn_invalid_streams_raise_lzfse_error(bad_stream: bytes) -> None:
     with pytest.raises(LZFSEError):
         lzvn_decompress(bad_stream)
+
+
+def test_lzvn_decompress_max_length_and_bomb_protection() -> None:
+    import tracemalloc
+
+    # Validation errors
+    for bad_type in (True, False, 1.5, "10"):
+        with pytest.raises(TypeError):
+            lzvn_decompress(_LZVN_EOS, max_length=bad_type)  # type: ignore[arg-type]
+    for bad_val in (-1, -100):
+        with pytest.raises(ValueError):
+            lzvn_decompress(_LZVN_EOS, max_length=bad_val)
+
+    # Empty EOS with max_length=0 succeeds; non-empty raises
+    assert lzvn_decompress(_LZVN_EOS, max_length=0) == b""
+    assert lzvn_decompress(lzvn_compress(b"A"), max_length=1) == b"A"
+    with pytest.raises(LZFSEError, match="exceeds max_length"):
+        lzvn_decompress(lzvn_compress(b"A"), max_length=0)
+
+    # Exact fit succeeds only if EOS is valid
+    sample = b"LZVN-exact-fit-" * 20
+    encoded = lzvn_compress(sample)
+    assert lzvn_decompress(encoded, max_length=len(sample)) == sample
+    assert lzvn_decompress(encoded, max_length=len(sample) + 5) == sample
+    with pytest.raises(LZFSEError, match="exceeds max_length"):
+        lzvn_decompress(encoded, max_length=len(sample) - 1)
+    # Missing EOS on exact fit must still fail integrity validation
+    with pytest.raises(LZFSEError):
+        lzvn_decompress(encoded[:-8], max_length=len(sample))
+
+    # ~100 KB -> ~13.55 MB amplifying raw LZVN stream stops early
+    bomb = b"\xe1A\x00\x01" + (b"\xf0\xff" * 50000) + _LZVN_EOS
+    assert 95_000 < len(bomb) < 105_000
+    tracemalloc.start()
+    try:
+        with pytest.raises(LZFSEError, match="exceeds max_length"):
+            lzvn_decompress(bomb, max_length=4096)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 1024 * 1024

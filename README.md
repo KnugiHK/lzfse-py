@@ -88,27 +88,27 @@ python -m lzfse c file
 
 - `lzfse.LZFSECompressor(*, chunk_size: int = 262144)`
   Incremental LZFSE compressor with `.compress(data) -> bytes`, `.finish() -> bytes`, and context manager support.
-- `lzfse.LZFSEDecompressor()`
-  Incremental LZFSE decompressor with `.decompress(data) -> bytes`, `.finish() -> bytes`, `.finished` property, and context manager support (preserves cross-block match history up to 262,139 bytes).
+- `lzfse.LZFSEDecompressor(*, max_length: int | None = None)`
+  Incremental LZFSE decompressor with `.decompress(data) -> bytes`, `.finish() -> bytes`, `.finished` property, and context manager support (preserves cross-block match history up to 262,139 bytes). If `max_length` is set (`>= 0`), raises `LZFSEError` as soon as cumulative decoded output exceeds `max_length` bytes (unlike one-shot `decompress()`, it never returns silently truncated data).
 - `lzfse.compress_iter(chunks: Iterable[BufferLike], *, chunk_size: int = 262144) -> Iterator[bytes]`
   Lazily compresses an iterable of buffer-like chunks, yielding non-empty compressed chunks ending with `bvx$`.
-- `lzfse.decompress_iter(chunks: Iterable[BufferLike]) -> Iterator[bytes]`
-  Lazily decompresses an iterable of LZFSE-encoded chunks, yielding decoded blocks incrementally.
+- `lzfse.decompress_iter(chunks: Iterable[BufferLike], *, max_length: int | None = None) -> Iterator[bytes]`
+  Lazily decompresses an iterable of LZFSE-encoded chunks, yielding decoded blocks incrementally and raising `LZFSEError` if `max_length` is exceeded.
 
 ### Stream & File Helpers
 
 - `lzfse.compress_stream(reader: BinaryIO, writer: BinaryIO, *, chunk_size: int = 1 << 20) -> None`
-- `lzfse.decompress_stream(reader: BinaryIO, writer: BinaryIO, *, chunk_size: int = 1 << 20) -> None`
-  Stream helpers reading from `reader` and writing incrementally to `writer` without closing or seeking either stream.
+- `lzfse.decompress_stream(reader: BinaryIO, writer: BinaryIO, *, chunk_size: int = 1 << 20, max_length: int | None = None) -> None`
+  Stream helpers reading from `reader` and writing incrementally to `writer` without closing or seeking either stream. `decompress_stream` raises `LZFSEError` if decoded output exceeds `max_length`.
 - `lzfse.compress_file(src: str | os.PathLike[str], dst: str | os.PathLike[str], *, chunk_size: int = 1 << 20) -> None`
-- `lzfse.decompress_file(src: str | os.PathLike[str], dst: str | os.PathLike[str], *, chunk_size: int = 1 << 20) -> None`
-  Convenience file helpers accepting path strings or `os.PathLike` objects.
+- `lzfse.decompress_file(src: str | os.PathLike[str], dst: str | os.PathLike[str], *, chunk_size: int = 1 << 20, max_length: int | None = None) -> None`
+  Convenience file helpers accepting path strings or `os.PathLike` objects. `decompress_file` raises `LZFSEError` if decoded output exceeds `max_length`.
 
 ### Standalone LZVN & Block Inspection
 
 - `lzfse.lzvn_compress(data: bytes | bytearray | memoryview) -> bytes`
-- `lzfse.lzvn_decompress(data: bytes | bytearray | memoryview) -> bytes`
-  Compress and decompress standalone raw LZVN streams (terminating with the 8-byte LZVN EOS marker, without `bvxn` framing).
+- `lzfse.lzvn_decompress(data: bytes | bytearray | memoryview, *, max_length: int | None = None) -> bytes`
+  Compress and decompress standalone raw LZVN streams (terminating with the 8-byte LZVN EOS marker, without `bvxn` framing). If `max_length` is set (`>= 0`), `lzvn_decompress` stops early and raises `LZFSEError` if decoded output exceeds `max_length`.
 - `lzfse.BlockInfo(offset: int, magic: bytes, size: int, raw_size: int | None)`
 - `lzfse.iter_blocks(data: bytes | bytearray | memoryview) -> Iterator[BlockInfo]`
   Parse LZFSE stream headers without decompressing payloads and yield `BlockInfo` records for each block through `bvx$`.
