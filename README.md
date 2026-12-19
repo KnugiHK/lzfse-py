@@ -192,4 +192,5 @@ Because this is a pure-Python implementation, throughput on incompressible or hi
 ## Reference & License
 
 - Algorithm & reference C implementation: https://github.com/lzfse/lzfse
+- Credits: Entirely written with Gemini
 - License: [BSD-3-Clause](LICENSE)
