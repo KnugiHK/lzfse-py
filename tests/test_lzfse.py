@@ -846,6 +846,8 @@ def test_compress_roundtrip_all_sizes_and_patterns() -> None:
     assert compress(memoryview(sample)) == expected_compressed
     padded = b"PAD" + sample + b"END"
     assert compress(memoryview(padded)[3:-3]) == expected_compressed
+    u16 = memoryview(sample[:100]).cast("H")
+    assert decompress(compress(u16)) == sample[:100]
     doubled = bytes(b for byte in sample[:50] for b in (byte, 0))
     assert decompress(compress(memoryview(doubled)[::2])) == sample[:50]
 

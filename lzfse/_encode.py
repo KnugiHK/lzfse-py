@@ -28,7 +28,13 @@ from ._decode import (
     _MATCHES_PER_BLOCK,
     _V2_PREFIX_STRUCT,
 )
-from ._fse import BufferLike, FSEOutStream, init_encoder_table, normalize_freq
+from ._fse import (
+    BufferLike,
+    FSEOutStream,
+    as_byte_view,
+    init_encoder_table,
+    normalize_freq,
+)
 from ._lzvn import encode_lzvn
 
 _LZVN_MIN_SRC_SIZE = 8
@@ -39,6 +45,8 @@ _MAX_M_VALUE = 2359
 _MAX_D_VALUE = 262139
 _MAX_MATCH_LENGTH = 100 * _MAX_M_VALUE
 _MAX_UNCOMPRESSED_BLOCK = 0x7FFFFFFF
+
+_U32_STRUCT = struct.Struct("<I")
 
 _SMALL_FREQ_CODE = (
     (0, 2),
@@ -332,13 +340,14 @@ def _encode_lzfse(src: bytes) -> bytes:
             push_match(src_literal + chunk, src_literal + chunk - 1, 0)
             count -= chunk
 
-    table: dict[bytes, list[int]] = {}
+    table: dict[int, list[int]] = {}
+    unpack_u32 = _U32_STRUCT.unpack_from
     pending: tuple[int, int, int] | None = None
     pos = 0
     encode_end = src_len - 4
 
     while pos <= encode_end:
-        key = src[pos : pos + 4]
+        key = unpack_u32(src, pos)[0]
         refs = table.get(key)
 
         best_len = 0
@@ -349,8 +358,6 @@ def _encode_lzfse(src: bytes) -> bytes:
                 max_len = _MAX_MATCH_LENGTH
             for ref in refs:
                 if pos - ref > _MAX_D_VALUE:
-                    continue
-                if src[ref : ref + 4] != key:
                     continue
                 length = 4
                 while (
@@ -430,8 +437,8 @@ def _encode_lzfse(src: bytes) -> bytes:
 
 def compress(data: BufferLike) -> bytes:
     """Compress data using LZFSE and return the encoded bytes."""
-    mv = memoryview(data)
-    src = bytes(mv)
+    mv = as_byte_view(data)
+    src = mv.tobytes()
     src_len = len(src)
 
     if src_len == 0:
